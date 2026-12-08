@@ -50,6 +50,12 @@ class FixerOutput(BaseModel):
 
 def _build_fixer_prompt(state: AgentState) -> str:
     test_results = state.get("test_results", {})
+    human_guidance = (state.get("human_guidance") or "").strip()
+    guidance_section = (
+        f"\nHuman guidance for this repair:\n{human_guidance}\n"
+        if human_guidance
+        else ""
+    )
     failure_feedback = ""
     if test_results:
         if test_results.get("status") == "patch_failed":
@@ -81,6 +87,7 @@ def _build_fixer_prompt(state: AgentState) -> str:
 
     return (
         f"Diagnosis: {state.get('diagnosis_summary')}\n\n"
+        f"{guidance_section}\n"
         f"Source Code Context:\n{formatted_code}\n"
         f"{failure_feedback}\n"
         "Generate a valid git unified diff to fix the issue."

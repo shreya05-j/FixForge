@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import type { FixForgeStreamState } from '../hooks/useFixForgeStream';
 
 interface WorkstationViewProps {
@@ -20,14 +20,17 @@ export default function WorkstationView({
     sessionDetails?.diagnosis?.ast_context?.source_files_read ||
     [];
 
-  const fileList = realTargetFiles.length > 0
-    ? realTargetFiles
-    : ['src/flask/app.py', 'src/flask/ctx.py', 'src/flask/wrappers.py'];
+  const fileList = realTargetFiles;
+  const fileListKey = fileList.join('\0');
 
-  const [selectedFile, setSelectedFile] = useState<string>(fileList[0] || 'src/flask/app.py');
+  const [selectedFile, setSelectedFile] = useState<string>(fileList[0] || '');
   const [activePaneTab, setActivePaneTab] = useState<'diff' | 'ast' | 'root_cause'>('diff');
   const [terminalInput, setTerminalInput] = useState('');
   const [customTerminalLogs, setCustomTerminalLogs] = useState<string[]>([]);
+
+  useEffect(() => {
+    setSelectedFile(fileList[0] || '');
+  }, [fileListKey]);
 
   // Real AST functions and classes from session diagnosis
   const astFunctions: any[] = sessionDetails?.diagnosis?.ast_context?.functions || [];
@@ -35,8 +38,9 @@ export default function WorkstationView({
 
   // Real patch diff and root cause from session
   const latestPatch =
-    sessionDetails?.attempts?.[sessionDetails.attempts.length - 1]?.patch_diff ||
     streamState.finalDiff ||
+    streamState.chunks ||
+    sessionDetails?.attempts?.[sessionDetails.attempts.length - 1]?.patch_diff ||
     '';
 
   const rootCause = sessionDetails?.diagnosis?.diff_trees?.root_cause ||
@@ -49,18 +53,14 @@ export default function WorkstationView({
     const cmd = terminalInput.trim();
     const newLogs = [...customTerminalLogs, `$ ${cmd}`];
     if (cmd.startsWith('pytest')) {
-      if (sessionDetails?.attempts?.[0]?.test_logs) {
-        newLogs.push(sessionDetails.attempts[0].test_logs);
-      } else {
-        newLogs.push('Executing pytest in sandbox container...');
-        newLogs.push('pytest tests/ -v (container execution complete)');
-      }
+      const logs = sessionDetails?.attempts?.[sessionDetails.attempts.length - 1]?.test_logs;
+      newLogs.push(typeof logs === 'string' && logs ? logs : 'No sandbox logs have been persisted for this session.');
     } else if (cmd === 'ast-scan') {
       newLogs.push(`AST Scanner found ${astFunctions.length} functions, ${astClasses.length} classes.`);
     } else if (cmd === 'git diff') {
       newLogs.push(latestPatch || 'No patch diff available.');
     } else {
-      newLogs.push(`Executed: ${cmd}`);
+      newLogs.push('Commands are not executed here; use the live analysis workflow for sandbox actions.');
     }
     setCustomTerminalLogs(newLogs);
     setTerminalInput('');
@@ -76,14 +76,14 @@ export default function WorkstationView({
             DEVELOPER WORKSTATION // AST &amp; CODE STUDIO
           </div>
           <h2 className="font-headline-md text-primary font-bold flex items-center gap-2">
-            <span>{sessionDetails?.repository || 'pallets/flask'}</span>
+            <span>{sessionDetails?.repository || 'No session selected'}</span>
             {activeSession && (
               <span className="text-text-muted font-mono text-xs px-2 py-0.5 bg-surface-container border border-border-muted truncate max-w-48">
                 #{activeSession.split('-')[0]}
               </span>
             )}
             <span className="text-text-muted font-mono text-sm px-2 py-0.5 bg-surface-container border border-border-muted">
-              branch: {sessionDetails?.branch || 'main'}
+              branch: {sessionDetails?.branch || '—'}
             </span>
           </h2>
         </div>
@@ -110,6 +110,9 @@ export default function WorkstationView({
             <span className="text-xs text-primary font-mono">{fileList.length}</span>
           </div>
           <div className="p-2 space-y-1 overflow-y-auto max-h-48 border-b border-border-muted">
+            {fileList.length === 0 && (
+              <div className="p-3 text-[11px] text-text-muted italic">No source files have been retrieved for this session.</div>
+            )}
             {fileList.map((file: string) => (
               <button
                 key={file}

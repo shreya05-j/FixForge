@@ -7,7 +7,7 @@ import asyncio
 import logging
 import httpx
 from datetime import datetime, timezone
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
@@ -147,7 +147,8 @@ class StartSessionRequest(BaseModel):
         return trimmed
 
 class ActionRequest(BaseModel):
-    action: str
+    action: Literal["approve_pr", "request_retry", "dismiss"]
+    guidance: Optional[str] = Field(None, max_length=4000)
 
 async def run_repair_workflow(session_uuid: uuid.UUID, initial_state: AgentState):
     """Executes the LangGraph repair pipeline asynchronously and broadcasts live SSE events.
@@ -821,29 +822,91 @@ async def get_session(session_id: str, db: AsyncSession = Depends(get_db)):
     }
 
 @router.post("/{session_id}/action")
-async def handle_action(session_id: str, payload: ActionRequest, db: AsyncSession = Depends(get_db)):
+async def handle_action(
+    session_id: str,
+    payload: ActionRequest,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
+):
     """Handle Human-in-the-Loop actions (approve_pr, request_retry, dismiss)."""
     try:
         session_uuid = uuid.UUID(session_id)
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid UUID format")
 
-    stmt = select(ReviewSession).where(ReviewSession.id == session_uuid)
+    stmt = select(ReviewSession).where(ReviewSession.id == session_uuid).options(
+        selectinload(ReviewSession.diagnosis)
+    )
     result = await db.execute(stmt)
     session = result.scalars().first()
     
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
         
-    if payload.action not in ["approve_pr", "request_retry", "dismiss"]:
-        raise HTTPException(status_code=400, detail="Invalid action")
-        
     if payload.action == "approve_pr":
         session.status = "approved"
     elif payload.action == "request_retry":
-        session.status = "retrying"
+        if session.status in {"running", "retrying"}:
+            raise HTTPException(status_code=409, detail="This session is already running.")
+
+        parsed = parse_github_target(session.repo_url or "")
+        if not parsed:
+            raise HTTPException(status_code=422, detail="The session repository URL cannot be retried.")
+
+        diagnosis = session.diagnosis
+        diff_trees = diagnosis.diff_trees if diagnosis and diagnosis.diff_trees else {}
+        root_cause = (
+            diff_trees.get("root_cause")
+            or (diagnosis.failure_classification if diagnosis else None)
+            or "Retry the previous repair attempt."
+        )
+        raw_targets = diff_trees.get("target_files", [])
+        target_files = (
+            [target for target in raw_targets if isinstance(target, str)]
+            if isinstance(raw_targets, list)
+            else []
+        )
+        target_file = target_files[0] if target_files else None
+        guidance = (payload.guidance or "").strip()
+        issue_body = str(root_cause)
+        if guidance:
+            issue_body = f"{issue_body}\n\nHuman guidance for this retry:\n{guidance}"
+
+        initial_state: AgentState = {
+            "repo_name": f"{parsed['owner']}/{parsed['repo']}",
+            "repo_url": parsed["repo_url"],
+            "branch": session.branch or "main",
+            "issue_id": "retry",
+            "issue_title": f"Retry repair: {root_cause}",
+            "issue_body": issue_body,
+            "stack_trace": None,
+            "target_files": target_files,
+            "target_file": target_file,
+            "target_hint": os.path.splitext(os.path.basename(target_file))[0] if target_file else None,
+            "plan": "",
+            "retrieved_ast_context": {},
+            "historical_fix_context": [],
+            "repo_checkout_path": None,
+            "retriever_fallback": False,
+            "diagnosis_summary": "",
+            "candidate_diff": "",
+            "test_results": {},
+            "human_guidance": guidance or None,
+            "retry_count": 0,
+            "confidence_score": 0.0,
+            "confidence_breakdown": {},
+            "status": "running",
+        }
+
+        session.status = "running"
+        stream_manager.reset_session(session_id)
+        background_tasks.add_task(run_repair_workflow, session_uuid, initial_state)
     elif payload.action == "dismiss":
         session.status = "dismissed"
         
     await db.commit()
-    return {"status": "success", "action": payload.action, "session_id": session_id}
+    return {
+        "status": "started" if payload.action == "request_retry" else "success",
+        "action": payload.action,
+        "session_id": session_id,
+    }

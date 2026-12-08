@@ -25,6 +25,27 @@
   }
 }
 
+.route-entry {
+  animation: route-entry 220ms ease-out both;
+}
+
+@keyframes route-entry {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .route-entry {
+    animation: none;
+  }
+}
+
 .glass-border {
   border: 1px solid #494454;
 }

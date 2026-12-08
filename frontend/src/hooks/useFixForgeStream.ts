@@ -23,8 +23,16 @@ export interface FixForgeStreamState {
   finalDiff: string | null;
   githubComment: string | null;
   error: string | null;
+  connectionStatus: 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'closed' | 'error';
   verdict?: 'passed' | 'failed' | 'unverified' | null;
   isDemo?: boolean;
+}
+
+interface PersistedSessionSnapshot {
+  status: string;
+  confidence_score: number;
+  patch_diff: string | null;
+  attempts: Array<{ status: string; test_logs: string | null }>;
 }
 
 const initialState: FixForgeStreamState = {
@@ -40,9 +48,18 @@ const initialState: FixForgeStreamState = {
   finalDiff: null,
   githubComment: null,
   error: null,
+  connectionStatus: 'idle',
 };
 
 const MAX_RECONNECT_ATTEMPTS = 5;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function isNodeStatus(value: unknown): value is 'completed' | 'failed' | 'unverified' {
+  return value === 'completed' || value === 'failed' || value === 'unverified';
+}
 
 export function useFixForgeStream(sessionId: string) {
   const [state, setState] = useState<FixForgeStreamState>(initialState);
@@ -54,7 +71,10 @@ export function useFixForgeStream(sessionId: string) {
   const engineRef = useRef<DemoPlaybackEngine | null>(null);
 
   const connect = useCallback(() => {
-    if (!sessionId) return;
+    if (!sessionId) {
+      setState({ ...initialState });
+      return;
+    }
     
     // Check if it's a demo scenario
     if (mockScenarios[sessionId]) {
@@ -65,13 +85,13 @@ export function useFixForgeStream(sessionId: string) {
          setState(update);
        });
        engineRef.current = engine;
-       setState(prev => ({...prev, isDemo: true, error: null}));
+       setState({ ...initialState, isDemo: true, connectionStatus: 'connected' });
        engine.play();
        return;
     }
 
     // Real SSE Connection
-    setState(prev => ({...prev, isDemo: false}));
+    setState({ ...initialState, isDemo: false, connectionStatus: 'connecting' });
     
     if (eventSourceRef.current) {
       eventSourceRef.current.close();
@@ -80,58 +100,94 @@ export function useFixForgeStream(sessionId: string) {
     const baseUrl = API_BASE_URL;
     const es = new EventSource(`${baseUrl}/api/sessions/${sessionId}/stream`);
     eventSourceRef.current = es;
+    const parseEvent = (event: Event): Record<string, unknown> | null => {
+      if (eventSourceRef.current !== es) return null;
+      const data = (event as MessageEvent).data;
+      if (typeof data !== 'string') return null;
+      try {
+        const parsed: unknown = JSON.parse(data);
+        if (isRecord(parsed)) return parsed;
+        throw new Error('Expected an object payload.');
+      } catch {
+        setState(prev => ({ ...prev, error: 'The session stream returned invalid event data.' }));
+        return null;
+      }
+    };
 
     es.addEventListener('node_start', (e: Event) => {
-      const msgEvent = e as MessageEvent;
-      const data = JSON.parse(msgEvent.data);
+      const data = parseEvent(e);
+      if (!data || typeof data.agent !== 'string') return;
+      const agent = data.agent;
       setState(prev => ({
         ...prev,
-        activeNode: data.agent,
+        connectionStatus: 'connected',
+        error: null,
+        activeNode: agent,
         nodes: {
           ...prev.nodes,
-          [data.agent]: { agent: data.agent, status: 'running' }
+          [agent]: { agent, status: 'running' }
         }
       }));
     });
 
     es.addEventListener('node_progress', (e: Event) => {
-      const msgEvent = e as MessageEvent;
-      const data = JSON.parse(msgEvent.data);
-      if (data.chunk) {
-        setState(prev => ({ ...prev, chunks: prev.chunks + data.chunk, isStreaming: true }));
+      const data = parseEvent(e);
+      if (!data) return;
+      const chunk = data.chunk;
+      const logLine = data.log_line;
+      if (typeof chunk === 'string') {
+        setState(prev => ({
+          ...prev,
+          connectionStatus: 'connected',
+          error: null,
+          chunks: prev.chunks + chunk,
+          isStreaming: true,
+        }));
       }
-      if (data.log_line) {
-        setState(prev => ({ ...prev, logs: [...prev.logs, data.log_line] }));
+      if (typeof logLine === 'string') {
+        setState(prev => ({
+          ...prev,
+          connectionStatus: 'connected',
+          error: null,
+          logs: [...prev.logs, logLine],
+        }));
       }
     });
 
     es.addEventListener('node_complete', (e: Event) => {
-      const msgEvent = e as MessageEvent;
-      const data = JSON.parse(msgEvent.data);
+      const data = parseEvent(e);
+      if (!data || typeof data.agent !== 'string' || !isNodeStatus(data.status)) return;
+      const agent = data.agent;
+      const status = data.status;
+      const output = isRecord(data.output) ? data.output : undefined;
       setState(prev => ({
         ...prev,
+        connectionStatus: 'connected',
         nodes: {
           ...prev.nodes,
-          [data.agent]: {
-            ...prev.nodes[data.agent],
-            status: data.status as 'completed' | 'failed' | 'unverified',
-            latency: data.latency,
-            output: data.output
+          [agent]: {
+            ...prev.nodes[agent],
+            status,
+            latency: typeof data.latency === 'number' ? data.latency : undefined,
+            output
           }
         },
-        finalDiff: data.agent === 'fixer' && data.output?.diff ? data.output.diff : prev.finalDiff,
+        finalDiff: agent === 'fixer' && typeof output?.diff === 'string' ? output.diff : prev.finalDiff,
         chunks: '',
         isStreaming: false,
       }));
     });
 
     es.addEventListener('retry_loop', (e: Event) => {
-      const msgEvent = e as MessageEvent;
-      const data = JSON.parse(msgEvent.data);
+      const data = parseEvent(e);
+      if (!data || typeof data.iteration !== 'number') return;
+      const iteration = data.iteration;
+      const message = typeof data.message === 'string' ? data.message : null;
       setState(prev => ({
         ...prev,
-        retryIteration: data.iteration,
-        retryMessage: data.message,
+        connectionStatus: 'connected',
+        retryIteration: iteration,
+        retryMessage: message,
         nodes: {
           ...prev.nodes,
           verifier: prev.nodes.verifier ? { ...prev.nodes.verifier, status: 'running' } : { agent: 'verifier', status: 'running' }
@@ -140,45 +196,77 @@ export function useFixForgeStream(sessionId: string) {
     });
 
     es.addEventListener('pipeline_complete', (e: Event) => {
-      const msgEvent = e as MessageEvent;
-      const data = JSON.parse(msgEvent.data);
+      const data = parseEvent(e);
+      if (!data) return;
+      const confidenceScore = typeof data.confidenceScore === 'number'
+        ? data.confidenceScore
+        : typeof data.confidence_score === 'number'
+          ? data.confidence_score
+          : null;
       setState(prev => ({
         ...prev,
         isComplete: true,
-        finalDiff: data.diff,
-        confidenceScore: data.confidenceScore ?? data.confidence_score,
-        githubComment: data.githubComment ?? data.github_comment,
-        verdict: data.verdict ?? (data.status === 'unverified' ? 'unverified' : (data.diff ? 'passed' : 'failed'))
+        activeNode: null,
+        isStreaming: false,
+        connectionStatus: 'closed',
+        error: null,
+        finalDiff: typeof data.diff === 'string' ? data.diff : null,
+        confidenceScore,
+        githubComment: typeof data.githubComment === 'string'
+          ? data.githubComment
+          : typeof data.github_comment === 'string'
+            ? data.github_comment
+            : null,
+        verdict: data.verdict === 'passed' || data.verdict === 'failed' || data.verdict === 'unverified'
+          ? data.verdict
+          : data.status === 'unverified'
+            ? 'unverified'
+            : data.diff
+              ? 'passed'
+              : 'failed'
       }));
       es.close();
     });
 
     es.addEventListener('error', (e: Event) => {
-      const msgEvent = e as MessageEvent;
-      const data = msgEvent.data ? JSON.parse(msgEvent.data) : { detail: 'Unknown streaming error' };
-      setState(prev => ({ ...prev, error: data.detail }));
+      const data = parseEvent(e);
+      const error = typeof data?.detail === 'string' ? data.detail : 'The session workflow reported an error.';
+      setState(prev => ({ ...prev, connectionStatus: 'error', error }));
+      es.close();
     });
 
-    es.onerror = (error) => {
-      console.warn("SSE Connection closed or complete:", error);
+    es.onerror = () => {
+      if (eventSourceRef.current !== es) return;
       es.close();
 
       if (reconnectAttemptsRef.current < MAX_RECONNECT_ATTEMPTS) {
         const backoffMs = Math.min(1000 * Math.pow(2, reconnectAttemptsRef.current), 5000);
         reconnectAttemptsRef.current++;
+        setState(prev => ({
+          ...prev,
+          connectionStatus: 'reconnecting',
+          error: 'Connection interrupted. Reconnecting to the session stream...',
+        }));
         reconnectTimeoutRef.current = setTimeout(connect, backoffMs);
       } else {
-        // Stream completed or server closed connection for finished session
-        setState(prev => ({ ...prev, isComplete: true, isStreaming: false, error: null }));
+        setState(prev => ({
+          ...prev,
+          connectionStatus: 'error',
+          isStreaming: false,
+          error: 'Unable to reconnect to the session stream. Refresh the session to try again.',
+        }));
       }
     };
 
     es.onopen = () => {
-      reconnectAttemptsRef.current = 0; 
+      if (eventSourceRef.current === es) {
+        setState(prev => ({ ...prev, connectionStatus: 'connected', error: null }));
+      }
     };
   }, [sessionId]);
 
   useEffect(() => {
+    reconnectAttemptsRef.current = 0;
     connect();
 
     return () => {
@@ -194,6 +282,48 @@ export function useFixForgeStream(sessionId: string) {
     };
   }, [connect]);
 
+  const reconnect = useCallback(() => {
+    reconnectAttemptsRef.current = 0;
+    if (reconnectTimeoutRef.current) {
+      clearTimeout(reconnectTimeoutRef.current);
+      reconnectTimeoutRef.current = null;
+    }
+    eventSourceRef.current?.close();
+    connect();
+  }, [connect]);
+
+  const restoreFromSession = useCallback((session: PersistedSessionSnapshot) => {
+    const finishedStatuses = ['completed', 'failed', 'unverified', 'approved', 'dismissed'];
+    if (!finishedStatuses.includes(session.status) || state.isComplete) return;
+
+    eventSourceRef.current?.close();
+    const lastAttempt = session.attempts[session.attempts.length - 1];
+    const verdict = session.status === 'unverified' || lastAttempt?.status === 'unverified'
+      ? 'unverified'
+      : session.status === 'failed' || lastAttempt?.status === 'failed'
+        ? 'failed'
+        : session.patch_diff
+          ? 'passed'
+          : 'failed';
+    const logs = lastAttempt?.test_logs
+      ? lastAttempt.test_logs.split(/\r?\n/)
+      : [];
+
+    setState(prev => ({
+      ...prev,
+      isComplete: true,
+      isStreaming: false,
+      activeNode: null,
+      connectionStatus: 'closed',
+      error: null,
+      finalDiff: session.patch_diff || prev.finalDiff,
+      confidenceScore: session.confidence_score,
+      verdict,
+      retryIteration: Math.max(prev.retryIteration, Math.max(session.attempts.length - 1, 0)),
+      logs: logs.length ? logs : prev.logs,
+    }));
+  }, [state.isComplete]);
+
   // Method to manually re-trigger demo if needed
   const replayDemo = useCallback(() => {
     if (state.isDemo && engineRef.current) {
@@ -201,5 +331,5 @@ export function useFixForgeStream(sessionId: string) {
     }
   }, [state.isDemo]);
 
-  return { ...state, replayDemo };
+  return { ...state, replayDemo, reconnect, restoreFromSession };
 }

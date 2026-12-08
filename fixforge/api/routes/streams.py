@@ -25,6 +25,11 @@ class SessionStreamManager:
         if session_id not in self._subscribers:
             self._subscribers[session_id] = set()
 
+    def reset_session(self, session_id: str):
+        self.init_session(session_id)
+        self._history[session_id].clear()
+        self._completed.pop(session_id, None)
+
     def publish_event(self, session_id: str, event_type: str, data: dict):
         self.init_session(session_id)
         

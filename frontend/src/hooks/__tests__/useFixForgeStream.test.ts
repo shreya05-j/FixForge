@@ -20,7 +20,7 @@ describe('useFixForgeStream Hook', () => {
     expect(result.current.isComplete).toBe(false);
   });
 
-  it('attempts reconnection and eventually falls back to demo mode on network failure', () => {
+  it('keeps failed streams incomplete after exhausting reconnection attempts', () => {
     // Mock EventSource that immediately triggers onerror
     class MockEventSource {
       listeners: Record<string, Function[]> = {};
@@ -57,7 +57,9 @@ describe('useFixForgeStream Hook', () => {
       vi.advanceTimersByTime(50000);
     });
 
-    // Should indicate fallback error and activate demo mode
+    // A disconnected stream must not be presented as a completed repair.
     expect(result.current.error).toBeDefined();
+    expect(result.current.connectionStatus).toBe('error');
+    expect(result.current.isComplete).toBe(false);
   });
 });

@@ -44,6 +44,7 @@ export class DemoPlaybackEngine {
       finalDiff: null,
       githubComment: null,
       error: null,
+      connectionStatus: 'connected',
       isDemo: true,
     });
 

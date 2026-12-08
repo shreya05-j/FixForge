@@ -15,18 +15,18 @@ export default function TelemetryView({
   const rawConfidence =
     streamState.confidenceScore !== null
       ? streamState.confidenceScore
-      : sessionDetails?.metrics?.overall_score ?? 0;
-  const confidencePercent = (rawConfidence * 100).toFixed(0);
+      : sessionDetails?.metrics?.overall_score ?? null;
+  const confidencePercent = rawConfidence === null ? null : (rawConfidence * 100).toFixed(0);
 
-  // Real breakdown points (max: 45, 30, 25)
-  const testPassConfidence = sessionDetails?.metrics?.test_pass_confidence ?? 0;
-  const testPassScore = Math.round(testPassConfidence * 45);
+  // Confidence signals are only shown when they were persisted by the API.
+  const testPassConfidence = sessionDetails?.metrics?.test_pass_confidence ?? null;
+  const testPassScore = testPassConfidence === null ? null : Math.round(testPassConfidence * 45);
 
-  const compilationConfidence = sessionDetails?.metrics?.compilation_confidence ?? (rawConfidence > 0 ? 0.8 : 0);
-  const compilationScore = Math.round(compilationConfidence * 30);
+  const compilationConfidence = sessionDetails?.metrics?.compilation_confidence ?? null;
+  const compilationScore = compilationConfidence === null ? null : Math.round(compilationConfidence * 30);
 
-  const semanticPreservation = sessionDetails?.metrics?.semantic_preservation_score ?? (rawConfidence > 0 ? 0.75 : 0);
-  const semanticScore = Math.round(semanticPreservation * 25);
+  const semanticPreservation = sessionDetails?.metrics?.semantic_preservation_score ?? null;
+  const semanticScore = semanticPreservation === null ? null : Math.round(semanticPreservation * 25);
 
   // Real attempt tokens and latency
   const latestAttempt = sessionDetails?.attempts?.[sessionDetails.attempts.length - 1];
@@ -44,28 +44,28 @@ export default function TelemetryView({
       id: '01',
       name: 'planner',
       label: 'Planner Agent',
-      defaultModel: health?.details?.llm?.model || 'qwen/qwen3.8-27b',
-      tokens: streamState.nodes['planner']?.output ? 450 : 0,
+      defaultModel: health?.details?.llm?.model || 'Not reported',
+      tokens: 0,
     },
     {
       id: '02',
       name: 'retriever',
       label: 'AST Retriever',
       defaultModel: 'Tree-sitter + AST',
-      tokens: streamState.nodes['retriever']?.output ? 620 : 0,
+      tokens: 0,
     },
     {
       id: '03',
       name: 'diagnoser',
       label: 'Diagnoser Agent',
-      defaultModel: sessionDetails?.diagnosis?.model_name || health?.details?.llm?.model || 'qwen/qwen3.8-27b',
+      defaultModel: sessionDetails?.diagnosis?.model_name || health?.details?.llm?.model || 'Not reported',
       tokens: diagnoserTokens,
     },
     {
       id: '04',
       name: 'fixer',
       label: 'Patch Synthesizer',
-      defaultModel: latestAttempt?.model_name || health?.details?.llm?.model || 'qwen/qwen3.8-27b',
+      defaultModel: latestAttempt?.model_name || health?.details?.llm?.model || 'Not reported',
       tokens: fixerTokens,
     },
     {
@@ -79,21 +79,21 @@ export default function TelemetryView({
       id: '06',
       name: 'confidence_engine',
       label: 'Bayesian Confidence Engine',
-      defaultModel: 'Bayesian Multi-Signal Calibrator',
-      tokens: streamState.nodes['confidence_engine']?.output ? 180 : 0,
+      defaultModel: 'Multi-signal calibrator',
+      tokens: 0,
     },
     {
       id: '07',
       name: 'reporter',
       label: 'Telemetry Reporter',
-      defaultModel: health?.details?.llm?.model || 'qwen/qwen3.8-27b',
-      tokens: streamState.nodes['reporter']?.output ? 280 : 0,
+      defaultModel: health?.details?.llm?.model || 'Not reported',
+      tokens: 0,
     },
   ];
 
   const telemetryRows = agents.map((agent) => {
     const node = streamState.nodes[agent.name];
-    const isCompleted = node?.status === 'completed' || (sessionDetails && agent.tokens > 0);
+    const isCompleted = node?.status === 'completed';
     const isRunning = node?.status === 'running' || streamState.activeNode === agent.name;
     const isUnverified = node?.status === 'unverified' || (agent.name === 'verifier' && health?.docker_mode !== 'live' && isCompleted);
 
@@ -145,7 +145,7 @@ export default function TelemetryView({
           </div>
           <div className="px-3 py-1.5 bg-surface-container border border-border-muted">
             <span className="text-text-muted">ACTIVE MODEL: </span>
-            <span className="text-emerald-400 font-bold">{health?.details?.llm?.model || 'qwen/qwen3.8-27b'}</span>
+            <span className="text-emerald-400 font-bold">{health?.details?.llm?.model || 'Not reported'}</span>
           </div>
         </div>
       </div>
@@ -158,11 +158,13 @@ export default function TelemetryView({
             OVERALL CONFIDENCE SCORE
           </div>
           <div className="font-headline-lg text-[64px] leading-none text-primary font-bold tracking-tighter">
-            {confidencePercent}<span className="text-[28px] text-text-muted">%</span>
+            {confidencePercent ?? '--'}<span className="text-[28px] text-text-muted">{confidencePercent === null ? '' : '%'}</span>
           </div>
           <div className="mt-3 font-code-sm text-xs">
-            {Number(confidencePercent) >= 80 ? (
-              <span className="text-emerald-400 font-bold">● High Confidence (Verified)</span>
+            {confidencePercent === null ? (
+              <span className="text-text-muted font-bold">● No confidence result yet</span>
+            ) : Number(confidencePercent) >= 80 ? (
+              <span className="text-emerald-400 font-bold">● High Confidence Score</span>
             ) : Number(confidencePercent) > 0 ? (
               <span className="text-amber-400 font-bold">● Calibrated Output</span>
             ) : (
@@ -183,14 +185,14 @@ export default function TelemetryView({
           <div>
             <div className="flex justify-between font-label-caps text-label-caps text-text-muted mb-1.5">
               <span>TEST PASS (SANDBOX EXECUTION)</span>
-              <span className="text-primary font-bold">{testPassScore} / 45 PTS</span>
+              <span className="text-primary font-bold">{testPassScore ?? '—'} / 45 PTS</span>
             </div>
             <div className="flex gap-1">
               {Array.from({ length: 10 }).map((_, i) => (
                 <div
                   key={i}
                   className={`h-2 flex-1 ${
-                    testPassScore > 0 && i < Math.round((testPassScore / 45) * 10)
+                    testPassScore !== null && i < Math.round((testPassScore / 45) * 10)
                       ? 'bg-emerald-400'
                       : 'border border-border-muted bg-surface-container'
                   }`}
@@ -203,14 +205,14 @@ export default function TelemetryView({
           <div>
             <div className="flex justify-between font-label-caps text-label-caps text-text-muted mb-1.5">
               <span>STATIC ANALYSIS (AST SYMBOL INTEGRITY)</span>
-              <span className="text-primary font-bold">{compilationScore} / 30 PTS</span>
+              <span className="text-primary font-bold">{compilationScore ?? '—'} / 30 PTS</span>
             </div>
             <div className="flex gap-1">
               {Array.from({ length: 10 }).map((_, i) => (
                 <div
                   key={i}
                   className={`h-2 flex-1 ${
-                    compilationScore > 0 && i < Math.round((compilationScore / 30) * 10)
+                    compilationScore !== null && i < Math.round((compilationScore / 30) * 10)
                       ? 'bg-primary'
                       : 'border border-border-muted bg-surface-container'
                   }`}
@@ -223,14 +225,14 @@ export default function TelemetryView({
           <div>
             <div className="flex justify-between font-label-caps text-label-caps text-text-muted mb-1.5">
               <span>HISTORICAL SUCCESS (CHROMADB MEMORY)</span>
-              <span className="text-primary font-bold">{semanticScore} / 25 PTS</span>
+              <span className="text-primary font-bold">{semanticScore ?? '—'} / 25 PTS</span>
             </div>
             <div className="flex gap-1">
               {Array.from({ length: 10 }).map((_, i) => (
                 <div
                   key={i}
                   className={`h-2 flex-1 ${
-                    semanticScore > 0 && i < Math.round((semanticScore / 25) * 10)
+                    semanticScore !== null && i < Math.round((semanticScore / 25) * 10)
                       ? 'bg-primary'
                       : 'border border-border-muted bg-surface-container'
                   }`}
@@ -299,7 +301,7 @@ export default function TelemetryView({
           <div className="font-label-caps text-label-caps text-text-muted mb-1">LLM INFERENCE ENGINE</div>
           <div className="text-primary font-bold text-sm flex items-center gap-1.5">
             <span className={`w-2 h-2 rounded-full ${health?.llm_mode === 'live' ? 'bg-emerald-400' : 'bg-amber-400'}`}></span>
-            Groq API ({health?.details?.llm?.model || 'qwen/qwen3.8-27b'})
+            LLM Provider ({health?.details?.llm?.model || (health?.llm_mode === 'live' ? 'Configured model' : 'Not connected')})
           </div>
           <div className="text-text-muted text-[10px] mt-1 font-mono uppercase">Mode: {health?.llm_mode || 'offline'}</div>
         </div>

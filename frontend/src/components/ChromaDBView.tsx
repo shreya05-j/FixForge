@@ -1,29 +1,10 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { toast } from 'sonner';
-import { API_BASE_URL } from '../config/env';
+import { api } from '../api/client';
+import type { MemoryFix, MemoryStats } from '../api/client';
 
 interface ChromaDBViewProps {
   onInjectHeuristic?: (heuristic: string) => void;
-}
-
-interface MemoryItem {
-  id: string;
-  repo: string;
-  file: string;
-  severity: string;
-  similarity: number;
-  description: string;
-  diff: string;
-}
-
-interface MemoryStats {
-  status: string;
-  persist_dir: string;
-  history_count: number;
-  code_chunks_count: number;
-  embedding_dimensions: number;
-  collections: string[];
-  distance_metric: string;
 }
 
 export default function ChromaDBView({ onInjectHeuristic }: ChromaDBViewProps) {
@@ -31,51 +12,45 @@ export default function ChromaDBView({ onInjectHeuristic }: ChromaDBViewProps) {
   const [similarityThreshold, setSimilarityThreshold] = useState(60);
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [newFixRepo, setNewFixRepo] = useState('pallets/flask');
+  const [newFixFile, setNewFixFile] = useState('main.py');
+  const [newFixSeverity, setNewFixSeverity] = useState('Medium');
   const [newFixDesc, setNewFixDesc] = useState('');
   const [newFixPatch, setNewFixPatch] = useState('');
   const [isLoading, setIsLoading] = useState(false);
-
-  const [stats, setStats] = useState<MemoryStats>({
-    status: 'connecting',
-    persist_dir: './chroma_data',
-    history_count: 0,
-    code_chunks_count: 0,
-    embedding_dimensions: 384,
-    collections: ['historical_fix_kb', 'repo_code_chunks'],
-    distance_metric: 'Cosine Similarity',
-  });
-
-  const [memoryEntries, setMemoryEntries] = useState<MemoryItem[]>([]);
+  const [isIndexing, setIsIndexing] = useState(false);
+  const [stats, setStats] = useState<MemoryStats | null>(null);
+  const [statsError, setStatsError] = useState<string | null>(null);
+  const [fixesError, setFixesError] = useState<string | null>(null);
+  const [memoryEntries, setMemoryEntries] = useState<MemoryFix[]>([]);
+  const fixesRequestId = useRef(0);
 
   // Fetch real ChromaDB statistics
   const fetchStats = useCallback(async () => {
     try {
-      const res = await fetch(`${API_BASE_URL}/api/memory/stats`);
-      if (res.ok) {
-        const data = await res.json();
-        setStats(data);
-      }
-    } catch {
-      // Fallback display if server restarting
+      setStats(await api.getMemoryStats());
+      setStatsError(null);
+    } catch (error) {
+      setStatsError(error instanceof Error ? error.message : 'Unable to load memory statistics.');
     }
   }, []);
 
   // Fetch real fixes from ChromaDB
   const fetchFixes = useCallback(async (query: string) => {
+    const requestId = ++fixesRequestId.current;
     setIsLoading(true);
     try {
-      const url = query.trim()
-        ? `${API_BASE_URL}/api/memory/fixes?query=${encodeURIComponent(query.trim())}`
-        : `${API_BASE_URL}/api/memory/fixes`;
-      const res = await fetch(url);
-      if (res.ok) {
-        const data = await res.json();
-        setMemoryEntries(data);
+      const entries = await api.getMemoryFixes(query);
+      if (requestId === fixesRequestId.current) {
+        setMemoryEntries(entries);
+        setFixesError(null);
       }
-    } catch {
-      toast.error('Failed to query ChromaDB vector store');
+    } catch (error) {
+      if (requestId === fixesRequestId.current) {
+        setMemoryEntries([]);
+        setFixesError(error instanceof Error ? error.message : 'Failed to query ChromaDB vector store.');
+      }
     } finally {
-      setIsLoading(false);
+      if (requestId === fixesRequestId.current) setIsLoading(false);
     }
   }, []);
 
@@ -93,8 +68,9 @@ export default function ChromaDBView({ onInjectHeuristic }: ChromaDBViewProps) {
   }, [searchQuery, fetchFixes]);
 
   const filteredEntries = memoryEntries.filter((item) => {
-    return item.similarity * 100 >= similarityThreshold;
+    return item.similarity === null || item.similarity * 100 >= similarityThreshold;
   });
+  const supportsSimilarityThreshold = stats?.distance_metric === 'Cosine Distance';
 
   const handleAddFix = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -102,27 +78,25 @@ export default function ChromaDBView({ onInjectHeuristic }: ChromaDBViewProps) {
       toast.error('Please enter both problem description and ground truth patch.');
       return;
     }
+    setIsIndexing(true);
     try {
-      const res = await fetch(`${API_BASE_URL}/api/memory/index`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          repo: newFixRepo,
-          description: newFixDesc,
-          diff: newFixPatch,
-          file: 'src/flask/wrappers.py',
-          severity: 'Medium',
-        }),
+      await api.indexMemoryFix({
+        repo: newFixRepo.trim(),
+        description: newFixDesc.trim(),
+        diff: newFixPatch.trim(),
+        file: newFixFile.trim() || 'main.py',
+        severity: newFixSeverity,
       });
-      if (!res.ok) throw new Error('API failed');
       toast.success('Vector embedding generated and stored in ChromaDB!');
       setIsAddModalOpen(false);
       setNewFixDesc('');
       setNewFixPatch('');
-      fetchStats();
-      fetchFixes('');
-    } catch {
-      toast.error('Failed to index new fix into ChromaDB');
+      void fetchStats();
+      void fetchFixes(searchQuery);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Failed to index new fix into ChromaDB.');
+    } finally {
+      setIsIndexing(false);
     }
   };
 
@@ -136,15 +110,14 @@ export default function ChromaDBView({ onInjectHeuristic }: ChromaDBViewProps) {
             CHROMADB VECTOR MEMORY // REAL-TIME SEMANTIC STORE
           </div>
           <h2 className="font-headline-md text-primary font-bold">
-            Historical Bug Fix Knowledge Base ({stats.history_count} Indexed)
+            Historical Bug Fix Knowledge Base ({stats?.history_count ?? '—'} Indexed)
           </h2>
         </div>
         <div className="flex items-center gap-3">
           <button
             onClick={() => {
-              fetchStats();
-              fetchFixes(searchQuery);
-              toast.info('Refreshed ChromaDB memory from server');
+              void fetchStats();
+              void fetchFixes(searchQuery);
             }}
             className="border border-border-muted text-text-muted hover:text-primary font-label-caps text-xs px-3 py-2 transition-colors flex items-center gap-1.5"
           >
@@ -165,24 +138,26 @@ export default function ChromaDBView({ onInjectHeuristic }: ChromaDBViewProps) {
       <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
         <div className="border border-border-muted bg-surface-deep p-4">
           <div className="font-label-caps text-label-caps text-text-muted mb-1">PERSISTENCE STORAGE</div>
-          <div className="text-primary font-mono text-sm font-bold truncate" title={stats.persist_dir}>
-            {stats.persist_dir}
+          <div className="text-primary font-mono text-sm font-bold truncate" title={stats?.persist_dir || statsError || ''}>
+            {stats?.persist_dir || 'Unavailable'}
           </div>
-          <div className="text-emerald-400 text-[10px] mt-1 font-mono">● {stats.status.toUpperCase()}</div>
+          <div className={`text-[10px] mt-1 font-mono ${statsError ? 'text-rose-400' : 'text-emerald-400'}`}>
+            ● {stats?.status.toUpperCase() || (statsError ? 'ERROR' : 'LOADING')}
+          </div>
         </div>
 
         <div className="border border-border-muted bg-surface-deep p-4">
           <div className="font-label-caps text-label-caps text-text-muted mb-1">INDEXED EMBEDDINGS</div>
           <div className="text-primary font-bold text-sm">
-            historical_fix_kb <span className="text-emerald-400 text-xs font-mono">({stats.history_count})</span>
+            historical_fix_kb <span className="text-emerald-400 text-xs font-mono">({stats?.history_count ?? '—'})</span>
           </div>
-          <div className="text-text-muted text-[10px] mt-1 font-mono">code_chunks ({stats.code_chunks_count})</div>
+          <div className="text-text-muted text-[10px] mt-1 font-mono">code_chunks ({stats?.code_chunks_count ?? '—'})</div>
         </div>
 
         <div className="border border-border-muted bg-surface-deep p-4">
           <div className="font-label-caps text-label-caps text-text-muted mb-1">EMBEDDING SPACE</div>
           <div className="text-primary font-bold text-sm">
-            {stats.embedding_dimensions}-dimensional
+            {stats?.embedding_dimensions ?? '—'}-dimensional
           </div>
           <div className="text-text-muted text-[10px] mt-1 font-mono">all-MiniLM-L6-v2</div>
         </div>
@@ -190,9 +165,9 @@ export default function ChromaDBView({ onInjectHeuristic }: ChromaDBViewProps) {
         <div className="border border-border-muted bg-surface-deep p-4">
           <div className="font-label-caps text-label-caps text-text-muted mb-1">DISTANCE METRIC</div>
           <div className="text-primary font-bold text-sm">
-            {stats.distance_metric}
+            {stats?.distance_metric ?? '—'}
           </div>
-          <div className="text-text-muted text-[10px] mt-1 font-mono">Live Cosine Distance</div>
+          <div className="text-text-muted text-[10px] mt-1 font-mono">From collection configuration</div>
         </div>
       </div>
 
@@ -211,7 +186,11 @@ export default function ChromaDBView({ onInjectHeuristic }: ChromaDBViewProps) {
           />
         </div>
         <div className="flex items-center gap-3 w-full md:w-auto font-code-sm text-xs text-text-muted">
-          <span className="whitespace-nowrap">Similarity Threshold ≥ {similarityThreshold}%</span>
+          <span className="whitespace-nowrap">
+            {supportsSimilarityThreshold
+              ? `Similarity Threshold ≥ ${similarityThreshold}%`
+              : 'Similarity threshold available for cosine collections'}
+          </span>
           <input
             type="range"
             min="10"
@@ -219,6 +198,7 @@ export default function ChromaDBView({ onInjectHeuristic }: ChromaDBViewProps) {
             step="5"
             value={similarityThreshold}
             onChange={(e) => setSimilarityThreshold(Number(e.target.value))}
+            disabled={!supportsSimilarityThreshold}
             className="cursor-pointer accent-primary"
           />
         </div>
@@ -226,10 +206,19 @@ export default function ChromaDBView({ onInjectHeuristic }: ChromaDBViewProps) {
 
       {/* List of Real Matched Memory Items */}
       <div className="space-y-4">
+        {statsError && (
+          <div role="alert" className="border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-200">
+            Memory statistics failed: {statsError}
+          </div>
+        )}
         {isLoading ? (
           <div className="border border-border-muted bg-surface-deep p-8 text-center text-primary font-code-sm text-xs flex justify-center items-center gap-2">
             <span className="animate-spin material-symbols-outlined text-[16px]">progress_activity</span>
             Querying ChromaDB vector embeddings...
+          </div>
+        ) : fixesError ? (
+          <div role="alert" className="border border-rose-500/40 bg-rose-500/10 p-8 text-center text-rose-200 font-code-sm text-xs">
+            {fixesError}
           </div>
         ) : filteredEntries.length === 0 ? (
           <div className="border border-border-muted bg-surface-deep p-8 text-center text-text-muted font-code-sm text-xs">
@@ -250,7 +239,11 @@ export default function ChromaDBView({ onInjectHeuristic }: ChromaDBViewProps) {
                 </div>
                 <div className="flex items-center gap-3">
                   <span className="text-primary border border-primary px-2.5 py-0.5 text-xs font-mono font-bold">
-                    {(item.similarity * 100).toFixed(0)}% Cosine Match
+                    {item.similarity !== null
+                      ? `${(item.similarity * 100).toFixed(0)}% Cosine Match`
+                      : item.distance !== null
+                        ? `${item.distance.toFixed(3)} ${item.distance_metric}`
+                        : 'Score unavailable'}
                   </span>
                   <span className="text-text-muted text-xs font-mono uppercase">{item.severity}</span>
                 </div>
@@ -281,7 +274,6 @@ export default function ChromaDBView({ onInjectHeuristic }: ChromaDBViewProps) {
               <div className="flex justify-end gap-3 pt-2">
                 <button
                   onClick={() => {
-                    toast.success(`Injected historical heuristic into Fixer prompt!`);
                     if (onInjectHeuristic) onInjectHeuristic(item.description);
                   }}
                   className="px-3 py-1.5 border border-border-muted text-primary font-label-caps text-[11px] hover:border-primary transition-colors flex items-center gap-1.5"
@@ -314,6 +306,28 @@ export default function ChromaDBView({ onInjectHeuristic }: ChromaDBViewProps) {
                 />
               </div>
               <div>
+                <label className="block text-text-muted font-label-caps mb-1">TARGET FILE</label>
+                <input
+                  type="text"
+                  value={newFixFile}
+                  onChange={(e) => setNewFixFile(e.target.value)}
+                  placeholder="src/module.py"
+                  className="w-full bg-[#0c0c0c] border border-border-muted text-on-surface p-2 focus:border-primary focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-text-muted font-label-caps mb-1">SEVERITY</label>
+                <select
+                  value={newFixSeverity}
+                  onChange={(e) => setNewFixSeverity(e.target.value)}
+                  className="w-full bg-[#0c0c0c] border border-border-muted text-on-surface p-2 focus:border-primary focus:outline-none"
+                >
+                  {['Low', 'Medium', 'High', 'Critical'].map((severity) => (
+                    <option key={severity} value={severity}>{severity}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
                 <label className="block text-text-muted font-label-caps mb-1">ISSUE / BUG DESCRIPTION</label>
                 <textarea
                   rows={3}
@@ -343,9 +357,10 @@ export default function ChromaDBView({ onInjectHeuristic }: ChromaDBViewProps) {
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 bg-primary text-background font-bold hover:bg-tertiary-fixed transition-colors"
+                  disabled={isIndexing}
+                  className="px-5 py-2 bg-primary text-background font-bold hover:bg-tertiary-fixed transition-colors disabled:opacity-50"
                 >
-                  Embed &amp; Save
+                  {isIndexing ? 'Indexing…' : 'Embed &amp; Save'}
                 </button>
               </div>
             </form>

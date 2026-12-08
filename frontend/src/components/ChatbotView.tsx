@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { API_BASE_URL } from '../config/env';
+import { api } from '../api/client';
 import { toast } from 'sonner';
 
 interface Message {
@@ -39,7 +39,7 @@ export default function ChatbotView({
   const bugSummary =
     currentScenario?.bug ||
     sessionDetails?.diagnosis?.failure_classification ||
-    'Automated Program Repair Session';
+    'No diagnosis available';
 
   const confidenceScore =
     currentScenario?.confidence ||
@@ -51,13 +51,14 @@ export default function ChatbotView({
     {
       id: 'init-1',
       role: 'assistant',
-      content: `### 👋 Welcome to FixForge Code Explainer!\n\nI am your **AI Program Repair Tutor**. I can explain in detail:\n- ❌ **What problem the previous code had** (${bugSummary})\n- ✅ **How FixForge solved it** (patch diff, logic repairs, and test verification)\n- ⚖️ **Before vs. After code comparison**\n\nCurrently analyzing: **\`${repoName}\`** ${confidenceScore > 0 ? `(${(confidenceScore * 100).toFixed(0)}% confidence)` : ''}\n\nClick a quick suggestion below or ask any question!`,
+      content: `### 👋 Welcome to FixForge Code Explainer!\n\nI can explain the diagnosis, patch, and verification details recorded for the selected session.\n\nCurrently analyzing: **\`${repoName}\`**${bugSummary !== 'No diagnosis available' ? `\nDiagnosis: ${bugSummary}` : ''}${confidenceScore > 0 ? ` (${(confidenceScore * 100).toFixed(0)}% confidence)` : ''}\n\nSelect a session and ask about its available data.`,
       source: 'semantic_engine',
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
     },
   ]);
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
+  const [requestError, setRequestError] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -80,6 +81,7 @@ export default function ChatbotView({
     setMessages((prev) => [...prev, userMsg]);
     if (!textToSend) setInput('');
     setLoading(true);
+    setRequestError(null);
 
     try {
       // Build context payload
@@ -97,36 +99,35 @@ export default function ChatbotView({
         : sessionDetails
         ? {
             repository: sessionDetails.repository,
-            bug: sessionDetails.diagnosis?.failure_classification || 'Automated test failure',
-            taxonomy: sessionDetails.diagnosis?.failure_classification || 'Logic Error',
-            severity: sessionDetails.diagnosis?.severity_rating || 'High',
-            confidence: sessionDetails.confidence_score || 0.85,
+            bug:
+              sessionDetails.diagnosis?.diff_trees?.root_cause ||
+              sessionDetails.diagnosis?.failure_classification ||
+              '',
+            taxonomy: sessionDetails.diagnosis?.failure_classification || '',
+            severity: sessionDetails.diagnosis?.severity_rating || '',
+            confidence:
+              sessionDetails.metrics?.overall_score ??
+              sessionDetails.confidence_score,
             patch_diff: sessionDetails.patch_diff || '',
             attempts: sessionDetails.attempts || [],
           }
         : null;
 
-      const historyPayload = messages.slice(-5).map((m) => ({
+      const historyPayload = messages
+        .filter((message) => !message.id.startsWith('init-'))
+        .slice(-6)
+        .map((m) => ({
         role: m.role,
         content: m.content,
       }));
 
-      const res = await fetch(`${API_BASE_URL}/api/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          message: text,
-          session_id: activeSession && !activeSession.startsWith('demo-') ? activeSession : null,
-          history: historyPayload,
-          demo_context: demoContext,
-        }),
+      const data = await api.chat({
+        message: text,
+        session_id: activeSession && !activeSession.startsWith('demo-') ? activeSession : null,
+        history: historyPayload,
+        demo_context: demoContext,
       });
 
-      if (!res.ok) {
-        throw new Error(`Server returned ${res.status}`);
-      }
-
-      const data = await res.json();
       const assistantMsg: Message = {
         id: `assist-${crypto.randomUUID()}`,
         role: 'assistant',
@@ -136,19 +137,11 @@ export default function ChatbotView({
       };
 
       setMessages((prev) => [...prev, assistantMsg]);
-    } catch (err: any) {
-      console.warn('Chat request fallback:', err);
-      // Graceful local explanation fallback if server is unreachable
-      const fallbackReply = generateClientSideFallback(text, currentScenario, sessionDetails);
-      const assistantMsg: Message = {
-        id: `assist-fallback-${crypto.randomUUID()}`,
-        role: 'assistant',
-        content: fallbackReply,
-        source: 'semantic_engine',
-        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-      };
-      setMessages((prev) => [...prev, assistantMsg]);
-      toast.info('Response generated via built-in Semantic Engine');
+      setRequestError(null);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Chat request failed.';
+      setRequestError(message);
+      toast.error(message);
     } finally {
       setLoading(false);
       setTimeout(() => inputRef.current?.focus(), 50);
@@ -156,6 +149,7 @@ export default function ChatbotView({
   };
 
   const clearChat = () => {
+    setRequestError(null);
     setMessages([
       {
         id: 'init-cleared',
@@ -360,7 +354,7 @@ export default function ChatbotView({
               <span className="font-bold text-sm text-primary">FixForge AI Explainer</span>
               <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-                ACTIVE
+                API CHAT
               </span>
             </div>
             <div className="text-[11px] text-text-muted truncate max-w-[260px]" title={`${repoName} - ${bugSummary}`}>
@@ -428,6 +422,11 @@ export default function ChatbotView({
 
       {/* Messages Thread */}
       <div className="flex-1 overflow-y-auto p-4 space-y-4 bg-background">
+        {requestError && (
+          <div role="alert" className="border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-200">
+            {requestError} Your message is still available above; resend it after the API is available.
+          </div>
+        )}
         {messages.map((msg) => {
           const isUser = msg.role === 'user';
           return (
@@ -530,58 +529,5 @@ export default function ChatbotView({
         </button>
       </form>
     </div>
-  );
-}
-
-// Fallback generator for completely offline or disconnected frontend
-function generateClientSideFallback(
-  query: string,
-  scenario: any,
-  sessionDetails: any
-): string {
-  const q = query.toLowerCase();
-  const repo = scenario?.repo || sessionDetails?.repository || 'pallets/flask';
-  const bug = scenario?.bug || sessionDetails?.diagnosis?.failure_classification || 'AssertionError';
-  const taxonomy = scenario?.taxonomy || sessionDetails?.diagnosis?.failure_classification || 'Logic Error';
-  const patchDiff =
-    scenario?.attempts?.[scenario.attempts.length - 1]?.diff ||
-    sessionDetails?.patch_diff ||
-    '- if self.request:\n+ if self.request and not self.request.closed:';
-
-  if (q.includes('problem') || q.includes('bug') || q.includes('why') || q.includes('fail')) {
-    return (
-      `### ❌ Previous Code Problem in \`${repo}\`\n\n` +
-      `**1. Issue Summary:** ${bug}\n` +
-      `**2. Taxonomy:** \`${taxonomy}\`\n` +
-      `**3. Why it failed:**\n` +
-      `The previous code lacked proper safety guards or async handling during execution. ` +
-      `When the test suite ran in the sandbox, an unhandled exception triggered an assertion failure.\n\n` +
-      `Ask me *"How was it solved?"* to see how FixForge repaired the logic!`
-    );
-  }
-
-  if (q.includes('solve') || q.includes('solution') || q.includes('how') || q.includes('fix')) {
-    return (
-      `### ✅ How FixForge Solved the Problem in \`${repo}\`\n\n` +
-      `**1. Repair Strategy:**\n` +
-      `FixForge generated a verified patch modifying the critical failure path.\n\n` +
-      `**2. Verified Patch Diff:**\n` +
-      `\`\`\`diff\n${patchDiff}\n\`\`\`\n\n` +
-      `**3. Verification:**\n` +
-      `- Sandbox pytest suite passed 100%.\n` +
-      `- Zero regression alerts detected.`
-    );
-  }
-
-  return (
-    `### 🔍 Before vs After Analysis for \`${repo}\`\n\n` +
-    `#### ❌ Before Fix (The Problem):\n` +
-    `- **Bug:** ${bug}\n` +
-    `- **Classification:** \`${taxonomy}\`\n` +
-    `- **Symptom:** Failing test assertions and background task crashes.\n\n` +
-    `#### ✅ After Fix (The Solution):\n` +
-    `- **Fix:** Safe execution check added to ensure clean lifecycle management.\n` +
-    `\`\`\`diff\n${patchDiff}\n\`\`\`\n` +
-    `All sandbox unit tests passed successfully!`
   );
 }

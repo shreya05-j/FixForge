@@ -95,3 +95,16 @@ async def test_chatbot_before_after_comparison():
         # Response should contain Before and After sections or comparison
         reply_lower = data["reply"].lower()
         assert "before" in reply_lower or "problem" in reply_lower or "after" in reply_lower or "fix" in reply_lower
+
+
+@pytest.mark.asyncio
+async def test_chatbot_without_context_does_not_invent_repair_results():
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        resp = await client.post("/api/chat", json={"message": "What happened?"})
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert "No session context is available" in data["reply"]
+    assert "85%" not in data["reply"]
+    assert "verified" not in data["reply"].lower()

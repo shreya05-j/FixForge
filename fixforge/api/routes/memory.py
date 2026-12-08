@@ -7,6 +7,17 @@ from core.config import settings
 
 router = APIRouter()
 
+
+def _distance_metric() -> str:
+    metadata = chroma_manager.history_kb.metadata or {}
+    space = metadata.get("hnsw:space", "l2")
+    return {
+        "cosine": "Cosine Distance",
+        "l2": "L2 Distance",
+        "ip": "Inner Product Distance",
+    }.get(space, str(space))
+
+
 class IndexFixRequest(BaseModel):
     repo: str = Field(..., description="Repository name")
     description: str = Field(..., description="Bug description / problem statement")
@@ -25,7 +36,7 @@ def get_memory_stats():
         "code_chunks_count": code_count,
         "embedding_dimensions": 384,
         "collections": ["historical_fix_kb", "repo_code_chunks"],
-        "distance_metric": "Cosine Similarity"
+        "distance_metric": _distance_metric()
     }
 
 @router.get("/fixes")
@@ -35,20 +46,20 @@ def get_historical_fixes(query: Optional[str] = None, limit: int = 20):
         items = []
         for r in results:
             dist = r.get("distance")
-            if dist is not None:
-                sim = max(0.0, min(1.0, 1.0 - (dist / 2.0)))
-                similarity = round(sim, 2)
-            else:
-                similarity = 0.85
             meta = r.get("metadata", {}) or {}
+            record_id = str(r.get("id") or meta.get("id") or "unknown")
+            distance_metric = _distance_metric()
+            similarity = round(1.0 - float(dist), 2) if dist is not None and distance_metric == "Cosine Distance" else None
             items.append({
-                "id": f"Fix #{meta.get('id', str(uuid.uuid4())[:8])}",
-                "repo": meta.get("repo", "unknown"),
-                "file": meta.get("file", meta.get("target_file", "source.py")),
-                "severity": meta.get("severity", "Medium"),
+                "id": f"Fix #{record_id[:8]}",
+                "repo": meta.get("repo") or "Unknown",
+                "file": meta.get("file") or meta.get("target_file") or "Unknown",
+                "severity": meta.get("severity") or "Unknown",
                 "similarity": similarity,
-                "description": r.get("document", ""),
-                "diff": meta.get("diff", ""),
+                "distance": float(dist) if dist is not None else None,
+                "distance_metric": distance_metric,
+                "description": r.get("document") or "",
+                "diff": meta.get("diff") or "",
             })
         return items
 
@@ -58,17 +69,20 @@ def get_historical_fixes(query: Optional[str] = None, limit: int = 20):
     ids = data.get("ids", [])
     documents = data.get("documents", []) or []
     metadatas = data.get("metadatas", []) or []
+    distance_metric = _distance_metric()
     for i, item_id in enumerate(ids):
         doc = documents[i] if i < len(documents) else ""
         meta = metadatas[i] if i < len(metadatas) and metadatas[i] else {}
         items.append({
             "id": f"Fix #{item_id[:8]}",
-            "repo": meta.get("repo", "pallets/flask"),
-            "file": meta.get("file", meta.get("target_file", "src/flask/wrappers.py")),
-            "severity": meta.get("severity", "Medium"),
-            "similarity": 0.94,
-            "description": doc or "Historical defect resolved with verified regression test.",
-            "diff": meta.get("diff", ""),
+            "repo": meta.get("repo") or "Unknown",
+            "file": meta.get("file") or meta.get("target_file") or "Unknown",
+            "severity": meta.get("severity") or "Unknown",
+            "similarity": None,
+            "distance": None,
+            "distance_metric": distance_metric,
+            "description": doc or "",
+            "diff": meta.get("diff") or "",
         })
     return items
 

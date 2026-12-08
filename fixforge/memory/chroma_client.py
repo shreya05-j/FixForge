@@ -16,30 +16,33 @@ class ChromaManager:
         )
         
     def query_history(self, query_text: str, n_results: int = 3) -> List[Dict[str, Any]]:
-        try:
-            count = self.history_kb.count()
-            if count == 0:
-                return []
-            actual_n = min(n_results, count)
-            results = self.history_kb.query(
-                query_texts=[query_text],
-                n_results=actual_n
-            )
-            # Flatten results
-            docs_list = results.get('documents')
-            if not docs_list or not docs_list[0]:
-                return []
-            docs = docs_list[0]
-            out = []
-            distances_list = results.get('distances')
-            distances = distances_list[0] if (distances_list is not None and len(distances_list) > 0 and distances_list[0] is not None) else []
-            metadatas_list = results.get('metadatas')
-            metadatas = metadatas_list[0] if (metadatas_list is not None and len(metadatas_list) > 0 and metadatas_list[0] is not None) else []
-            for i, (doc, meta) in enumerate(zip(docs, metadatas)):
-                dist = distances[i] if i < len(distances) else None
-                out.append({"document": doc, "metadata": meta, "distance": dist})
-            return out
-        except Exception:
+        count = self.history_kb.count()
+        if count == 0:
             return []
+        results = self.history_kb.query(
+            query_texts=[query_text],
+            n_results=min(n_results, count)
+        )
+        docs_list = results.get("documents")
+        if not docs_list or not docs_list[0]:
+            return []
+
+        docs = docs_list[0]
+        distances_list = results.get("distances") or []
+        distances = distances_list[0] if distances_list and distances_list[0] else []
+        metadatas_list = results.get("metadatas") or []
+        metadatas = metadatas_list[0] if metadatas_list and metadatas_list[0] else []
+        ids_list = results.get("ids") or []
+        ids = ids_list[0] if ids_list and ids_list[0] else []
+
+        return [
+            {
+                "id": ids[i] if i < len(ids) else None,
+                "document": doc,
+                "metadata": metadatas[i] if i < len(metadatas) else {},
+                "distance": distances[i] if i < len(distances) else None,
+            }
+            for i, doc in enumerate(docs)
+        ]
 
 chroma_manager = ChromaManager()

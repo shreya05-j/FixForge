@@ -57,9 +57,12 @@ FixForge AI is an explainable, self-verifying automated program repair system. I
 - **Docker Desktop:** (Optional for full sandbox test execution; if offline, sandbox runs in graceful `unverified` mode)
 
 ### Environment Setup (`.env`)
-Create `fixforge/.env` (or copy from `fixforge/.env.example`):
+For Docker Compose, create a repository-root `.env` beside `docker-compose.yml`; Compose reads this file and passes the configured values to the backend. For running the backend directly, use `fixforge/.env` (or copy from `fixforge/.env.example`).
 ```env
-GROQ_API_KEY=your_groq_api_key_here
+OPENAI_API_KEY=your_kodekloud_api_key_here
+OPENAI_BASE_URL=https://api.ai.kodekloud.com/v1
+FIXFORGE_MODEL=claude-haiku-5-5
+GROQ_API_KEY=
 GITHUB_WEBHOOK_SECRET=your_webhook_secret_here
 GITHUB_TOKEN=your_github_token_here
 PORT=8000
@@ -69,6 +72,7 @@ LLM_CONSISTENCY_SAMPLES=2
 DATABASE_URL=sqlite+aiosqlite:///./fixforge.db
 CHROMA_PERSIST_DIR=./chroma_data
 ```
+For Groq instead, set `GROQ_API_KEY`, `OPENAI_BASE_URL=https://api.groq.com/openai/v1`, and `FIXFORGE_MODEL` to a model available in your Groq account.
 
 ### 1. One-Command Startup
 To start both the FastAPI backend (:8000) and the Vite frontend (:5173) in one step:

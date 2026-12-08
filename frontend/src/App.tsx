@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useFixForgeStream } from './hooks/useFixForgeStream';
 import { Toaster, toast } from 'sonner';
 import { mockScenarios } from './data/mockScenarios';
@@ -7,7 +7,9 @@ import WorkstationView from './components/WorkstationView';
 import TelemetryView from './components/TelemetryView';
 import ChromaDBView from './components/ChromaDBView';
 import ChatbotView from './components/ChatbotView';
-import { API_BASE_URL } from './config/env';
+import LandingPage from './components/LandingPage';
+import { api, ApiError } from './api/client';
+import type { HealthInfo, SessionDetails, SessionSummary } from './api/client';
 import './index.css';
 
 const pipelineOrder = [
@@ -23,12 +25,47 @@ const pipelineOrder = [
 type SidebarTab = 'executions' | 'workstation' | 'telemetry' | 'chromadb' | 'chatbot';
 
 export default function App() {
+  const [pathname, setPathname] = useState(() => window.location.pathname);
+
+  useEffect(() => {
+    const syncPathname = () => setPathname(window.location.pathname);
+    window.addEventListener('popstate', syncPathname);
+    return () => window.removeEventListener('popstate', syncPathname);
+  }, []);
+
+  const navigate = (path: '/' | '/dashboard') => {
+    if (window.location.pathname !== path) {
+      window.history.pushState({}, '', path);
+    }
+    setPathname(path);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  return (
+    <>
+      {pathname === '/dashboard' ? (
+        <div key="dashboard" className="h-full w-full route-entry">
+          <Dashboard onHome={() => navigate('/')} />
+        </div>
+      ) : (
+        <div key="landing" className="h-full w-full route-entry">
+          <LandingPage onLaunch={() => navigate('/dashboard')} />
+        </div>
+      )}
+    </>
+  );
+}
+
+function Dashboard({ onHome }: { onHome: () => void }) {
   const [sessionId, setSessionId] = useState<string>('');
   const [activeSession, setActiveSession] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'diff' | 'diagnosis' | 'logs' | 'history'>('diff');
   const [sidebarTab, setSidebarTab] = useState<SidebarTab>('executions');
-  const [sessionDetails, setSessionDetails] = useState<any>(null);
+  const [isSidebarOpen, setIsSidebarOpen] = useState(false);
+  const [sessionDetails, setSessionDetails] = useState<SessionDetails | null>(null);
   const [isChatWidgetOpen, setIsChatWidgetOpen] = useState(false);
+  const [isStartingRun, setIsStartingRun] = useState(false);
+  const [isSessionActionPending, setIsSessionActionPending] = useState(false);
 
   // Interactive States
   const [isNewRunModalOpen, setIsNewRunModalOpen] = useState(false);
@@ -44,68 +81,131 @@ export default function App() {
   
   const [isHistoricalFixDrawerOpen, setIsHistoricalFixDrawerOpen] = useState(false);
 
-  interface HealthInfo {
-    overall_mode: 'LIVE' | 'PARTIAL' | 'FALLBACK';
-    llm_mode: 'live' | 'fallback';
-    docker_mode: 'live' | 'unavailable';
-    sandbox_image: 'present' | 'missing';
-    github_mode: 'dry_run' | 'live';
-    details?: {
-      llm?: { model?: string };
-    };
-  }
   const [health, setHealth] = useState<HealthInfo | null>(null);
+  const [healthError, setHealthError] = useState<string | null>(null);
+  const [sessionsError, setSessionsError] = useState<string | null>(null);
+  const [sessionError, setSessionError] = useState<string | null>(null);
+  const [isSessionLoading, setIsSessionLoading] = useState(false);
 
   useEffect(() => {
-    fetch(`${API_BASE_URL}/api/health`)
-      .then(r => r.json())
-      .then(data => setHealth(data))
-      .catch(() => setHealth({
-        overall_mode: 'FALLBACK',
-        llm_mode: 'fallback',
-        docker_mode: 'unavailable',
-        sandbox_image: 'missing',
-        github_mode: 'dry_run'
-      }));
+    if (!isSidebarOpen) return;
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setIsSidebarOpen(false);
+    };
+    window.addEventListener('keydown', closeOnEscape);
+    return () => window.removeEventListener('keydown', closeOnEscape);
+  }, [isSidebarOpen]);
+
+  const refreshHealth = useCallback(async () => {
+    try {
+      setHealth(await api.getHealth());
+      setHealthError(null);
+    } catch (error) {
+      setHealthError(error instanceof Error ? error.message : 'Unable to load backend health.');
+    }
   }, []);
 
-  const [liveSessions, setLiveSessions] = useState<any[]>([]);
+  const refreshLiveSessions = useCallback(async (showFeedback = false) => {
+    try {
+      setLiveSessions(await api.listSessions());
+      setSessionsError(null);
+      if (showFeedback) toast.success('Sessions refreshed.');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unable to load sessions.';
+      setSessionsError(message);
+      if (showFeedback) toast.error(message);
+    }
+  }, []);
 
-  const fetchLiveSessions = () => {
-    fetch(`${API_BASE_URL}/api/sessions`)
-      .then((r) => (r.ok ? r.json() : []))
-      .then((data) => {
-        if (Array.isArray(data)) setLiveSessions(data);
-      })
-      .catch(() => {});
-  };
+  const [liveSessions, setLiveSessions] = useState<SessionSummary[]>([]);
 
   useEffect(() => {
-    fetchLiveSessions();
-  }, []);
+    void refreshHealth();
+    void refreshLiveSessions();
+    const healthInterval = window.setInterval(() => void refreshHealth(), 30000);
+    const sessionsInterval = window.setInterval(() => void refreshLiveSessions(), 10000);
+    return () => {
+      window.clearInterval(healthInterval);
+      window.clearInterval(sessionsInterval);
+    };
+  }, [refreshHealth, refreshLiveSessions]);
 
   useEffect(() => {
     if (!activeSession) {
       setSessionDetails(null);
+      setSessionError(null);
       return;
     }
     if (mockScenarios[activeSession]) {
       setSessionDetails(null);
+      setSessionError(null);
+      setIsSessionLoading(false);
       return;
     }
-    fetch(`${API_BASE_URL}/api/sessions/${activeSession}`)
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
-        if (data) setSessionDetails(data);
-      })
-      .catch(() => {});
+
+    let cancelled = false;
+    const loadSession = async () => {
+      try {
+        const details = await api.getSession(activeSession);
+        if (!cancelled) {
+          setSessionDetails(details);
+          setSessionError(null);
+        }
+      } catch (error) {
+        if (!cancelled) {
+          setSessionError(error instanceof Error ? error.message : 'Unable to load session details.');
+        }
+      } finally {
+        if (!cancelled) setIsSessionLoading(false);
+      }
+    };
+
+    setSessionDetails(null);
+    setSessionError(null);
+    setIsSessionLoading(true);
+    void loadSession();
+    const interval = window.setInterval(() => void loadSession(), 5000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+    };
   }, [activeSession]);
 
   const streamState = useFixForgeStream(activeSession || '');
   const logsEndRef = useRef<HTMLDivElement>(null);
 
+  useEffect(() => {
+    setActiveAttemptTab(0);
+    setActiveTab('diff');
+  }, [activeSession]);
+
+  useEffect(() => {
+    if (activeSession && sessionDetails && !streamState.isDemo) {
+      streamState.restoreFromSession(sessionDetails);
+    }
+  }, [activeSession, sessionDetails, streamState.isDemo, streamState.restoreFromSession]);
+
+  useEffect(() => {
+    if (activeSession && streamState.isComplete && !streamState.isDemo) {
+      let cancelled = false;
+      void refreshLiveSessions();
+      void api.getSession(activeSession).then((details) => {
+        if (!cancelled) setSessionDetails(details);
+      }).catch((error: unknown) => {
+        if (!cancelled) {
+          setSessionError(error instanceof Error ? error.message : 'Unable to refresh session details.');
+        }
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+  }, [activeSession, streamState.isComplete, streamState.isDemo, refreshLiveSessions]);
+
   // Derive scenario data for the UI
   const currentScenario = streamState.isDemo && activeSession ? mockScenarios[activeSession] : null;
+  const sessionAttempts = sessionDetails?.attempts || [];
+  const historyTabCount = Math.max(sessionAttempts.length, streamState.retryIteration + 1, 1);
 
   // Auto-scroll logic
   useEffect(() => {
@@ -116,86 +216,59 @@ export default function App() {
 
   // Error toast observer
   useEffect(() => {
-    if (streamState.error) {
+    if (streamState.error && streamState.connectionStatus === 'error') {
       toast.error(`Stream Error: ${streamState.error}`);
     }
-  }, [streamState.error]);
+  }, [streamState.error, streamState.connectionStatus]);
 
   const handleConnect = (e: React.FormEvent) => {
     e.preventDefault();
     if (sessionId.trim()) {
       setActiveSession(sessionId.trim());
-      toast.success(`Connected to session ${sessionId}`);
+      toast.info('Opening session details…');
     }
   };
 
   const handleNewRun = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newRunUrl) return;
+    if (!newRunUrl.trim() || isStartingRun) return;
+    setIsStartingRun(true);
     try {
       toast.info("Triggering new analysis...");
-      const res = await fetch(`${API_BASE_URL}/api/sessions/start`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: newRunUrl })
-      });
-      if (!res.ok) {
-        const errorData = await res.json().catch(() => null);
-        const errorDetail =
-          errorData?.detail ||
-          (Array.isArray(errorData?.detail) ? errorData.detail[0]?.msg : null) ||
-          'Failed to start analysis.';
-        toast.error(`Analysis Request Error: ${errorDetail}`);
-        return;
-      }
-      const data = await res.json();
+      const data = await api.startSession(newRunUrl.trim());
       setSessionId(data.session_id);
       setActiveSession(data.session_id);
       setIsNewRunModalOpen(false);
       setNewRunUrl('');
-      fetchLiveSessions();
-      if (data.docker) {
-        setHealth((previous) => previous ? {
-          ...previous,
-          docker_mode: data.docker.mode,
-          sandbox_image: data.docker.image === 'present' ? 'present' : 'missing',
-          overall_mode: data.docker.mode === 'live' && previous.llm_mode === 'live'
-            ? 'LIVE'
-            : data.docker.mode === 'unavailable' && previous.llm_mode === 'fallback'
-              ? 'FALLBACK'
-              : 'PARTIAL',
-        } : previous);
-      }
+      void refreshLiveSessions();
+      void refreshHealth();
       if (data.docker?.mode === 'live' && data.docker?.image === 'present') {
         toast.success("Docker sandbox ready. Live analysis started!");
       } else {
         toast.warning(`Live analysis started without Docker verification: ${data.docker?.detail || 'Docker is unavailable.'}`);
       }
-    } catch (err: any) {
-      toast.error(
-        err?.message === 'Failed to fetch'
-          ? "Cannot reach backend. Please ensure the backend is running on port 8000."
-          : (err?.message || "Error starting analysis")
-      );
+    } catch (error) {
+      toast.error(error instanceof ApiError ? error.message : 'Error starting analysis.');
+    } finally {
+      setIsStartingRun(false);
     }
   };
 
   const handleApprove = async () => {
     if (!activeSession) return toast.error("No active session.");
     if (streamState.isDemo) {
-      return toast.success("DEMO MODE: PR Successfully Approved & Pushed to GitHub!", { id: 'approve' });
+      return toast.info("Demo action only: no GitHub changes were made.", { id: 'approve' });
     }
+    setIsSessionActionPending(true);
     try {
       toast.loading("Approving PR...", { id: 'approve' });
-      const res = await fetch(`${API_BASE_URL}/api/sessions/${activeSession}/action`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'approve_pr' })
-      });
-      if (!res.ok) throw new Error('API failed');
-      toast.success("PR Successfully Approved & Pushed to GitHub!", { id: 'approve' });
-    } catch (err) {
-      toast.error("Failed to approve PR (backend disconnected).", { id: 'approve' });
+      await api.sessionAction(activeSession, 'approve_pr');
+      toast.success('Fix approved. No pull request was created by this action.', { id: 'approve' });
+      void refreshLiveSessions();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Failed to approve this fix.', { id: 'approve' });
+    } finally {
+      setIsSessionActionPending(false);
     }
   };
 
@@ -203,29 +276,46 @@ export default function App() {
     if (!activeSession) return;
     if (streamState.isDemo) {
       setIsRetryModalOpen(false);
-      return toast.success("DEMO MODE: Retry requested successfully!", { id: 'retry' });
+      return toast.info("Demo mode: no backend retry was started.", { id: 'retry' });
     }
+    setIsSessionActionPending(true);
     try {
       toast.loading("Requesting retry loop...", { id: 'retry' });
-      const res = await fetch(`${API_BASE_URL}/api/sessions/${activeSession}/action`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'request_retry', guidance: retryGuidance })
-      });
-      if (!res.ok) throw new Error('API failed');
+      await api.sessionAction(activeSession, 'request_retry', retryGuidance);
       setIsRetryModalOpen(false);
       setRetryGuidance('');
-      toast.success("Retry requested successfully!", { id: 'retry' });
-    } catch (err) {
-      toast.error("Failed to request retry.", { id: 'retry' });
-      setIsRetryModalOpen(false);
+      streamState.reconnect();
+      setActiveTab('logs');
+      void refreshLiveSessions();
+      toast.success("Retry started. Reconnecting to the live execution stream.", { id: 'retry' });
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Failed to request retry.', { id: 'retry' });
+    } finally {
+      setIsSessionActionPending(false);
     }
   };
 
-  const handleDismiss = () => {
-    setActiveSession(null);
-    setSessionId('');
-    toast.info("Session dismissed and archived.");
+  const handleDismiss = async () => {
+    if (!activeSession) return;
+    if (streamState.isDemo) {
+      setActiveSession(null);
+      setSessionId('');
+      toast.info('Demo session dismissed.');
+      return;
+    }
+
+    setIsSessionActionPending(true);
+    try {
+      await api.sessionAction(activeSession, 'dismiss');
+      setActiveSession(null);
+      setSessionId('');
+      void refreshLiveSessions();
+      toast.success('Session dismissed.');
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Failed to dismiss session.');
+    } finally {
+      setIsSessionActionPending(false);
+    }
   };
 
   const copyDiff = () => {
@@ -262,11 +352,25 @@ export default function App() {
       <Toaster position="bottom-right" theme="dark" />
 
       {/* TopNavBar */}
-      <header className="bg-background dark:bg-background docked full-width top-0 border-b border-border-muted flex justify-between items-center w-full px-margin-desktop h-16 shrink-0 z-50">
-        <div className="flex items-center gap-4">
-          <div className="font-headline-md text-headline-md font-bold text-primary dark:text-primary tracking-tight">
+      <header className="relative z-50 flex h-16 w-full shrink-0 items-center justify-between border-b border-white/10 bg-background/95 px-4 shadow-lg shadow-black/10 backdrop-blur-xl sm:px-6 lg:px-8">
+        <div className="flex min-w-0 items-center gap-3 sm:gap-4">
+          <button
+            type="button"
+            onClick={() => setIsSidebarOpen((open) => !open)}
+            aria-label={isSidebarOpen ? 'Close workspace navigation' : 'Open workspace navigation'}
+            aria-expanded={isSidebarOpen}
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-border-muted bg-surface-container text-text-muted transition hover:border-primary/40 hover:text-primary xl:hidden"
+          >
+            <span className="material-symbols-outlined">{isSidebarOpen ? 'close' : 'menu'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={onHome}
+            aria-label="Return to FixForge home"
+            className="font-headline-md text-headline-md font-bold text-primary dark:text-primary tracking-tight"
+          >
             FixForge AI
-          </div>
+          </button>
           {/* System Mode Badge */}
           {streamState.isDemo ? (
             <span
@@ -294,6 +398,14 @@ export default function App() {
               }`}></span>
               {health.overall_mode}
             </span>
+          ) : healthError ? (
+            <span
+              id="mode-badge"
+              className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded text-[11px] font-black tracking-widest uppercase border bg-rose-500/20 text-rose-300 border-rose-500/50"
+              title={healthError}
+            >
+              API OFFLINE
+            </span>
           ) : (
             <span id="mode-badge" className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded text-[11px] font-black tracking-widest uppercase border bg-surface-container text-text-muted border-border-muted">
               CHECKING...
@@ -307,7 +419,7 @@ export default function App() {
               if (e.target.value) {
                 setActiveSession(e.target.value);
                 setSessionId(e.target.value);
-                toast.info(`Loaded scenario: ${e.target.value}`);
+                toast.info('Opening selected session…');
               }
             }}
           >
@@ -343,57 +455,34 @@ export default function App() {
           </form>
         </div>
 
-        <nav className="hidden md:flex items-center gap-6">
-          <button 
-            onClick={() => setSidebarTab('executions')}
-            className={`${sidebarTab === 'executions' ? 'text-primary font-bold border-b-2 border-primary' : 'text-text-muted hover:text-primary'} h-16 flex items-center pt-0.5 cursor-pointer font-body-md transition-colors`}
+        <div className="flex shrink-0 items-center gap-2 sm:gap-3">
+          <button
+            onClick={() => {
+              void refreshHealth();
+              void refreshLiveSessions(true);
+            }}
+            title="Refresh backend health and sessions"
+            aria-label="Refresh backend data"
+            className="flex h-9 w-9 items-center justify-center rounded-lg border border-transparent text-text-muted transition hover:border-border-muted hover:bg-surface-container hover:text-primary"
           >
-            Dashboard
+            <span className="material-symbols-outlined">refresh</span>
           </button>
-          <button 
-            onClick={() => setSidebarTab('workstation')}
-            className={`${sidebarTab === 'workstation' ? 'text-primary font-bold border-b-2 border-primary' : 'text-text-muted hover:text-primary'} h-16 flex items-center pt-0.5 cursor-pointer font-body-md transition-colors`}
-          >
-            Workstation
-          </button>
-          <button 
-            onClick={() => setSidebarTab('telemetry')}
-            className={`${sidebarTab === 'telemetry' ? 'text-primary font-bold border-b-2 border-primary' : 'text-text-muted hover:text-primary'} h-16 flex items-center pt-0.5 cursor-pointer font-body-md transition-colors`}
-          >
-            Telemetry
-          </button>
-          <button 
-            onClick={() => setSidebarTab('chromadb')}
-            className={`${sidebarTab === 'chromadb' ? 'text-primary font-bold border-b-2 border-primary' : 'text-text-muted hover:text-primary'} h-16 flex items-center pt-0.5 cursor-pointer font-body-md transition-colors`}
-          >
-            ChromaDB
-          </button>
-          <button 
-            onClick={() => setSidebarTab('chatbot')}
-            className={`${sidebarTab === 'chatbot' ? 'text-primary font-bold border-b-2 border-primary' : 'text-text-muted hover:text-primary'} h-16 flex items-center gap-1.5 pt-0.5 cursor-pointer font-body-md transition-colors`}
-          >
-            <span className="material-symbols-outlined text-[18px]">smart_toy</span>
-            AI Chatbot
-          </button>
-        </nav>
-
-        <div className="flex items-center gap-4">
           <button 
             onClick={() => setIsNewRunModalOpen(true)}
-            className="hidden md:flex items-center gap-2 border border-primary text-primary font-label-caps text-label-caps px-4 py-2 hover:bg-surface-container transition-colors"
+            className="hidden md:flex items-center gap-2 rounded-lg border border-primary/40 bg-primary/10 px-4 py-2 font-label-caps text-label-caps text-primary transition hover:border-primary hover:bg-primary/15"
           >
             <span className="material-symbols-outlined text-[16px]">play_arrow</span>
             Run FixForge
           </button>
-          <div className="flex items-center gap-3 text-text-muted border-l border-border-muted pl-4">
-            <button className="hover:text-primary transition-colors relative">
+          <div className="flex items-center gap-1.5 border-l border-border-muted pl-2 text-text-muted sm:gap-2 sm:pl-3">
+            <button aria-label="Notifications" className="relative flex h-9 w-9 items-center justify-center rounded-lg transition hover:bg-surface-container hover:text-primary">
               <span className="material-symbols-outlined">notifications</span>
               {streamState.activeNode && (
                 <span className="absolute top-0 right-0 w-2 h-2 bg-primary rounded-full animate-pulse" />
               )}
             </button>
-            <button className="hover:text-primary transition-colors"><span className="material-symbols-outlined">settings</span></button>
-            <div className="w-8 h-8 rounded-none bg-surface-container border border-border-muted overflow-hidden ml-2 cursor-pointer flex items-center justify-center text-text-muted hover:text-primary transition-colors" title="Operator Profile">
+            <button aria-label="Settings" className="flex h-9 w-9 items-center justify-center rounded-lg transition hover:bg-surface-container hover:text-primary"><span className="material-symbols-outlined">settings</span></button>
+            <div className="ml-1 flex h-9 w-9 cursor-pointer items-center justify-center overflow-hidden rounded-lg border border-border-muted bg-surface-container text-text-muted transition hover:border-primary/40 hover:text-primary" title="Operator Profile">
               <span className="material-symbols-outlined text-[18px]">account_circle</span>
             </div>
           </div>
@@ -415,8 +504,32 @@ export default function App() {
 
       <div className="flex flex-1 overflow-hidden relative">
         {/* SideNavBar */}
-        <aside className="bg-surface-container-lowest dark:bg-surface-container-lowest docked fixed left-0 h-full w-60 border-r border-border-muted flex flex-col z-40 hidden xl:flex shrink-0">
+        {isSidebarOpen && (
+          <button
+            type="button"
+            aria-label="Close workspace navigation"
+            onClick={() => setIsSidebarOpen(false)}
+            className="fixed inset-x-0 bottom-0 top-16 z-40 bg-black/60 backdrop-blur-sm xl:hidden"
+          />
+        )}
+        <aside
+          aria-label="Workspace sidebar"
+          className={`fixed left-0 top-16 z-50 h-[calc(100vh-4rem)] w-64 shrink-0 flex-col border-r border-white/10 bg-surface-container-lowest/95 shadow-2xl shadow-black/30 backdrop-blur-xl transition-transform duration-300 xl:translate-x-0 ${
+            isSidebarOpen ? 'flex translate-x-0' : 'hidden -translate-x-full xl:flex'
+          }`}
+        >
           <div className="p-6 border-b border-border-muted">
+            <div className="mb-4 flex items-center justify-between xl:hidden">
+              <span className="font-label-caps text-[10px] tracking-[0.16em] text-text-muted">WORKSPACE MENU</span>
+              <button
+                type="button"
+                aria-label="Close workspace navigation"
+                onClick={() => setIsSidebarOpen(false)}
+                className="flex h-8 w-8 items-center justify-center rounded-lg text-text-muted transition hover:bg-white/[0.06] hover:text-primary"
+              >
+                <span className="material-symbols-outlined text-[18px]">close</span>
+              </button>
+            </div>
             <div className="flex items-center gap-3 mb-4">
               <div className="w-10 h-10 bg-surface-deep border border-border-muted flex items-center justify-center shrink-0">
                 <span className="material-symbols-outlined text-primary">dns</span>
@@ -447,53 +560,58 @@ export default function App() {
               </button>
             )}
           </div>
-          <nav className="flex-1 py-4 flex flex-col">
+          <nav aria-label="Workspace sections" className="flex flex-1 flex-col px-2 py-4">
             <button 
-              onClick={() => setSidebarTab('workstation')}
-              className={`flex items-center gap-4 px-4 py-3 transition-all duration-150 ease-in-out font-body-sm text-body-sm w-full text-left ${
+              onClick={() => { setSidebarTab('workstation'); setIsSidebarOpen(false); }}
+              aria-current={sidebarTab === 'workstation' ? 'page' : undefined}
+              className={`mb-1 flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left font-body-sm text-body-sm transition-all duration-150 ${
                 sidebarTab === 'workstation'
-                  ? 'bg-surface-container-highest text-primary font-bold border-l-2 border-primary'
-                  : 'text-text-muted hover:bg-surface-container hover:text-primary'
+                  ? 'bg-primary/10 text-primary font-semibold'
+                  : 'text-text-muted hover:bg-white/[0.04] hover:text-primary'
               }`}
             >
               <span className="material-symbols-outlined">terminal</span> Workstation
             </button>
             <button 
-              onClick={() => setSidebarTab('executions')}
-              className={`flex items-center gap-4 px-4 py-3 transition-all duration-150 ease-in-out font-body-sm text-body-sm w-full text-left ${
+              onClick={() => { setSidebarTab('executions'); setIsSidebarOpen(false); }}
+              aria-current={sidebarTab === 'executions' ? 'page' : undefined}
+              className={`mb-1 flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left font-body-sm text-body-sm transition-all duration-150 ${
                 sidebarTab === 'executions'
-                  ? 'bg-surface-container-highest text-primary font-bold border-l-2 border-primary'
-                  : 'text-text-muted hover:bg-surface-container hover:text-primary'
+                  ? 'bg-primary/10 text-primary font-semibold'
+                  : 'text-text-muted hover:bg-white/[0.04] hover:text-primary'
               }`}
             >
               <span className="material-symbols-outlined" style={{fontVariationSettings: sidebarTab === 'executions' ? "'FILL' 1" : undefined}}>account_tree</span> Executions
             </button>
             <button 
-              onClick={() => setSidebarTab('telemetry')}
-              className={`flex items-center gap-4 px-4 py-3 transition-all duration-150 ease-in-out font-body-sm text-body-sm w-full text-left ${
+              onClick={() => { setSidebarTab('telemetry'); setIsSidebarOpen(false); }}
+              aria-current={sidebarTab === 'telemetry' ? 'page' : undefined}
+              className={`mb-1 flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left font-body-sm text-body-sm transition-all duration-150 ${
                 sidebarTab === 'telemetry'
-                  ? 'bg-surface-container-highest text-primary font-bold border-l-2 border-primary'
-                  : 'text-text-muted hover:bg-surface-container hover:text-primary'
+                  ? 'bg-primary/10 text-primary font-semibold'
+                  : 'text-text-muted hover:bg-white/[0.04] hover:text-primary'
               }`}
             >
               <span className="material-symbols-outlined">analytics</span> Telemetry
             </button>
             <button 
-              onClick={() => setSidebarTab('chromadb')}
-              className={`flex items-center gap-4 px-4 py-3 transition-all duration-150 ease-in-out font-body-sm text-body-sm w-full text-left ${
+              onClick={() => { setSidebarTab('chromadb'); setIsSidebarOpen(false); }}
+              aria-current={sidebarTab === 'chromadb' ? 'page' : undefined}
+              className={`mb-1 flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left font-body-sm text-body-sm transition-all duration-150 ${
                 sidebarTab === 'chromadb'
-                  ? 'bg-surface-container-highest text-primary font-bold border-l-2 border-primary'
-                  : 'text-text-muted hover:bg-surface-container hover:text-primary'
+                  ? 'bg-primary/10 text-primary font-semibold'
+                  : 'text-text-muted hover:bg-white/[0.04] hover:text-primary'
               }`}
             >
               <span className="material-symbols-outlined">database</span> ChromaDB Memory
             </button>
             <button 
-              onClick={() => setSidebarTab('chatbot')}
-              className={`flex items-center gap-4 px-4 py-3 transition-all duration-150 ease-in-out font-body-sm text-body-sm w-full text-left ${
+              onClick={() => { setSidebarTab('chatbot'); setIsSidebarOpen(false); }}
+              aria-current={sidebarTab === 'chatbot' ? 'page' : undefined}
+              className={`mb-1 flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left font-body-sm text-body-sm transition-all duration-150 ${
                 sidebarTab === 'chatbot'
-                  ? 'bg-surface-container-highest text-primary font-bold border-l-2 border-primary'
-                  : 'text-text-muted hover:bg-surface-container hover:text-primary'
+                  ? 'bg-primary/10 text-primary font-semibold'
+                  : 'text-text-muted hover:bg-white/[0.04] hover:text-primary'
               }`}
             >
               <span className="material-symbols-outlined" style={{fontVariationSettings: sidebarTab === 'chatbot' ? "'FILL' 1" : undefined}}>smart_toy</span> AI Chatbot
@@ -502,8 +620,31 @@ export default function App() {
         </aside>
 
         {/* Main Canvas */}
-        <main className="flex-1 xl:ml-60 h-full overflow-y-auto bg-background p-margin-mobile md:p-margin-desktop relative">
-          <div className="max-w-7xl mx-auto space-y-8 pb-20">
+        <main className="relative h-full flex-1 overflow-y-auto bg-background p-4 sm:p-6 xl:ml-64 xl:p-8">
+          <div className="mx-auto max-w-[1440px] space-y-6 pb-20 sm:space-y-8">
+            {(healthError || sessionsError) && (
+              <div role="alert" className="border border-rose-500/40 bg-rose-500/10 p-4 text-sm text-rose-200 flex flex-col md:flex-row md:items-center justify-between gap-3">
+                <span>{healthError || sessionsError}</span>
+                <button
+                  onClick={() => {
+                    void refreshHealth();
+                    void refreshLiveSessions(true);
+                  }}
+                  className="border border-rose-400/50 px-3 py-1.5 hover:bg-rose-500/20"
+                >
+                  Retry API connection
+                </button>
+              </div>
+            )}
+            {activeSession && (sessionError || isSessionLoading) && (
+              <div
+                role={sessionError ? 'alert' : 'status'}
+                className={`border p-3 text-sm ${sessionError ? 'border-rose-500/40 bg-rose-500/10 text-rose-200' : 'border-border-muted bg-surface-deep text-text-muted'}`}
+              >
+                {sessionError || 'Loading session details…'}
+              </div>
+            )}
+
             {sidebarTab === 'chatbot' && (
               <ChatbotView
                 activeSession={activeSession}
@@ -539,6 +680,12 @@ export default function App() {
               <ChromaDBView
                 onInjectHeuristic={(heuristic) => {
                   setRetryGuidance(`Consider historical fix pattern: ${heuristic}`);
+                  if (activeSession && !streamState.isDemo) {
+                    setIsRetryModalOpen(true);
+                    toast.success('Historical pattern added as retry guidance.');
+                  } else {
+                    toast.info('Select a live session to use this as retry guidance.');
+                  }
                 }}
               />
             )}
@@ -546,15 +693,17 @@ export default function App() {
             {sidebarTab === 'executions' && (
               <>
             {/* Header Section */}
-            <div>
-              <div className="flex items-center gap-2 text-text-muted font-label-caps text-label-caps mb-2">
-                <span className="material-symbols-outlined text-[14px]">smart_toy</span>
-                AUTONOMOUS PROGRAM REPAIR // FIXFORGE AI
+            <div className="space-y-3">
+              <div className="flex items-center gap-2 font-label-caps text-[10px] tracking-[0.16em] text-text-muted">
+                <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-primary/15 bg-primary/[0.07] text-primary">
+                  <span className="material-symbols-outlined text-[15px]">smart_toy</span>
+                </span>
+                FIXFORGE REPAIR WORKSPACE
               </div>
-              <h1 className="font-headline-lg text-headline-lg text-primary tracking-tight flex items-center gap-3">
+              <h1 className="flex items-center gap-3 text-3xl font-semibold tracking-tight text-primary sm:text-4xl">
                 {currentScenario ? currentScenario.title : activeSession ? `Execution Trace` : 'Awaiting Session'} 
                 {!currentScenario && activeSession && (
-                  <span className="text-text-muted font-normal text-[24px]">
+                  <span className="rounded-lg border border-white/10 bg-white/[0.03] px-2 py-1 font-mono text-base font-normal text-text-muted sm:text-lg">
                     #{activeSession.split('-')[0]}
                   </span>
                 )}
@@ -567,30 +716,139 @@ export default function App() {
                 )}
               </h1>
               {activeSession && (
-                <div className="flex items-center gap-3 mt-2 font-code-sm text-code-sm text-text-muted">
-                  <span className="flex items-center gap-1 border border-border-muted px-2 py-0.5">
-                    <span className="material-symbols-outlined text-[14px]">commit</span> {streamState.isComplete ? 'Execution Completed' : 'In Progress'}
+                <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-text-muted">
+                  <span className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 ${
+                    streamState.connectionStatus === 'error'
+                      ? 'border-rose-400/20 bg-rose-400/[0.06] text-rose-200'
+                      : streamState.connectionStatus === 'reconnecting'
+                        ? 'border-amber-400/20 bg-amber-400/[0.06] text-amber-200'
+                        : 'border-white/10 bg-white/[0.03]'
+                  }`}>
+                    <span className="material-symbols-outlined text-[14px]">commit</span>
+                    {streamState.isComplete
+                      ? `Execution ${sessionDetails?.status || 'Completed'}`
+                      : streamState.connectionStatus === 'reconnecting'
+                        ? 'Reconnecting'
+                        : streamState.connectionStatus === 'error'
+                          ? 'Stream unavailable'
+                          : 'In Progress'}
                   </span>
-                  <span>•</span>
-                  <span>{streamState.isDemo ? 'Triggered via Simulated Playback' : 'Triggered via Webhook'}</span>
+                  <span className="rounded-full border border-white/10 bg-white/[0.03] px-3 py-1">
+                    {streamState.isDemo ? 'Simulated playback' : 'Live API session'}
+                  </span>
                   {health && (
-                    <>
-                      <span>•</span>
-                      <span className="text-xs uppercase font-mono text-text-muted">
-                        LLM: <b className={health.llm_mode === 'live' ? 'text-emerald-400' : 'text-amber-400'}>{health.llm_mode}</b> | DOCKER: <b className={health.docker_mode === 'live' ? 'text-emerald-400' : 'text-rose-400'}>{health.docker_mode}</b>
-                      </span>
-                    </>
+                    <span className="rounded-full border border-white/10 bg-white/[0.03] px-3 py-1 font-mono uppercase">
+                      LLM <b className={health.llm_mode === 'live' ? 'text-emerald-400' : 'text-amber-400'}>{health.llm_mode}</b>
+                      <span className="mx-1.5 text-white/20">/</span>
+                      Docker <b className={health.docker_mode === 'live' ? 'text-emerald-400' : 'text-rose-400'}>{health.docker_mode}</b>
+                    </span>
                   )}
                 </div>
               )}
             </div>
 
             {!activeSession && (
-              <div className="border border-border-muted bg-surface-deep p-12 flex flex-col items-center justify-center text-center">
-                <span className="material-symbols-outlined text-[48px] text-text-muted mb-4">search</span>
-                <h3 className="font-headline-md text-primary mb-2">No Active Run</h3>
-                <p className="text-text-muted max-w-md">Enter a Session UUID, trigger a new run, or select a Demo Scenario to view the execution trace.</p>
-                <button onClick={() => setIsNewRunModalOpen(true)} className="mt-6 bg-primary text-background px-6 py-2 font-bold hover:bg-tertiary-fixed transition-colors">Start New Analysis</button>
+              <div className="space-y-5">
+                <section className="relative overflow-hidden rounded-3xl border border-white/10 bg-gradient-to-br from-surface-deep via-[#1c1725] to-[#151923] p-6 shadow-2xl shadow-black/20 sm:p-9">
+                  <div className="pointer-events-none absolute -right-20 -top-24 h-72 w-72 rounded-full bg-primary/10 blur-3xl" />
+                  <div className="relative grid gap-8 xl:grid-cols-[minmax(0,1fr)_280px] xl:items-center">
+                    <div className="max-w-2xl">
+                      <div className="mb-5 inline-flex items-center gap-2 rounded-full border border-emerald-300/15 bg-emerald-300/[0.06] px-3 py-1.5 font-label-caps text-[10px] tracking-wider text-emerald-200">
+                        <span className={`h-1.5 w-1.5 rounded-full ${health?.status === 'healthy' ? 'bg-emerald-300' : healthError ? 'bg-rose-300' : 'bg-amber-300 animate-pulse'}`} />
+                        {health?.status === 'healthy' ? 'WORKSPACE READY' : healthError ? 'BACKEND UNAVAILABLE' : 'CONNECTING TO WORKSPACE'}
+                      </div>
+                      <h2 className="text-3xl font-semibold leading-tight tracking-tight text-white sm:text-4xl">
+                        Turn a failure into a focused repair.
+                      </h2>
+                      <p className="mt-4 max-w-xl text-sm leading-6 text-white/55 sm:text-base">
+                        Start an analysis or pick up an existing session. Follow the diagnosis, inspect the patch, and review the available verification before taking action.
+                      </p>
+
+                      <div className="mt-7 flex flex-col gap-3 sm:flex-row">
+                        <button
+                          onClick={() => setIsNewRunModalOpen(true)}
+                          className="inline-flex items-center justify-center gap-2 rounded-xl bg-primary px-5 py-3 text-sm font-bold text-background shadow-lg shadow-primary/10 transition hover:-translate-y-0.5 hover:bg-tertiary-fixed"
+                        >
+                          <span className="material-symbols-outlined text-[18px]">rocket_launch</span>
+                          Start new analysis
+                        </button>
+                        <label className="flex min-w-0 flex-1 items-center gap-3 rounded-xl border border-white/10 bg-black/20 px-3 py-1.5 focus-within:border-primary/50 sm:max-w-sm">
+                          <span className="material-symbols-outlined text-text-muted">folder_open</span>
+                          <select
+                            aria-label="Open a session or demo"
+                            value=""
+                            onChange={(e) => {
+                              const selected = e.target.value;
+                              if (!selected) return;
+                              setActiveSession(selected);
+                              setSessionId(selected);
+                              toast.info(mockScenarios[selected] ? 'Opening demo scenario…' : 'Opening selected session…');
+                            }}
+                            className="min-w-0 flex-1 bg-transparent py-2 text-sm text-on-surface outline-none"
+                          >
+                            <option value="" disabled>Open session or demo…</option>
+                            {liveSessions.length > 0 && (
+                              <optgroup label="Live backend sessions">
+                                {liveSessions.map((session) => {
+                                  const repoLabel = session.repository?.replace('https://github.com/', '') || session.repository || 'Session';
+                                  return (
+                                    <option key={session.id} value={session.id}>
+                                      {repoLabel} (#{session.id.slice(0, 8)})
+                                    </option>
+                                  );
+                                })}
+                              </optgroup>
+                            )}
+                            <optgroup label="Offline demo scenarios">
+                              {Object.values(mockScenarios).map((scenario) => (
+                                <option key={scenario.id} value={scenario.id}>{scenario.title}</option>
+                              ))}
+                            </optgroup>
+                          </select>
+                        </label>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-3 xl:grid-cols-1">
+                      <div className="rounded-2xl border border-white/[0.08] bg-black/20 p-4">
+                        <div className="flex items-center justify-between text-xs text-white/45">
+                          <span>LIVE SESSIONS</span>
+                          <span className="material-symbols-outlined text-[16px]">history</span>
+                        </div>
+                        <div className="mt-3 text-3xl font-semibold tracking-tight text-white">{liveSessions.length}</div>
+                        <p className="mt-1 text-xs text-white/40">Available from the backend</p>
+                      </div>
+                      <div className="rounded-2xl border border-white/[0.08] bg-black/20 p-4">
+                        <div className="flex items-center justify-between text-xs text-white/45">
+                          <span>SYSTEM MODE</span>
+                          <span className="material-symbols-outlined text-[16px]">monitor_heart</span>
+                        </div>
+                        <div className="mt-3 text-xl font-semibold text-primary">{health?.overall_mode || (healthError ? 'Offline' : 'Checking')}</div>
+                        <p className="mt-1 truncate text-xs text-white/40" title={health?.details?.llm?.detail || healthError || ''}>
+                          {health ? `LLM ${health.llm_mode} · Docker ${health.docker_mode}` : healthError || 'Checking service health'}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                </section>
+
+                <section className="grid gap-3 md:grid-cols-3">
+                  {[
+                    ['account_tree', 'Follow the pipeline', 'See each agent stage and its current status.'],
+                    ['difference', 'Review the evidence', 'Inspect the patch, diagnosis, logs, and attempt history.'],
+                    ['psychology', 'Guide the next pass', 'Request a retry with focused human guidance.'],
+                  ].map(([icon, title, description]) => (
+                    <div key={title} className="flex gap-3 rounded-2xl border border-white/[0.07] bg-surface-deep/70 p-4">
+                      <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-primary/[0.08] text-primary">
+                        <span className="material-symbols-outlined text-[18px]">{icon}</span>
+                      </span>
+                      <div>
+                        <h3 className="text-sm font-semibold text-white">{title}</h3>
+                        <p className="mt-1 text-xs leading-5 text-white/45">{description}</p>
+                      </div>
+                    </div>
+                  ))}
+                </section>
               </div>
             )}
 
@@ -598,7 +856,7 @@ export default function App() {
               <>
                 {/* Verdict Banner */}
                 {streamState.isComplete && (
-                  <div className="border border-border-muted bg-surface-deep flex flex-col md:flex-row md:items-center justify-between p-6 relative overflow-hidden group animate-in fade-in slide-in-from-top-4 duration-500">
+                  <div className="group relative flex flex-col justify-between overflow-hidden rounded-2xl border border-white/10 bg-gradient-to-r from-surface-deep to-[#1d1927] p-5 sm:p-6 md:flex-row md:items-center">
                     <div className="absolute inset-0 bg-gradient-to-r from-background to-transparent opacity-50 pointer-events-none"></div>
                     <div className="relative z-10 flex items-start md:items-center gap-4">
                       {streamState.verdict === 'unverified' ? (
@@ -669,8 +927,11 @@ export default function App() {
                 )}
 
                 {/* Agent Flow Timeline */}
-                <div className="border border-border-muted p-4 bg-surface-deep">
-                  <div className="font-label-caps text-label-caps text-text-muted mb-4">EXECUTION PIPELINE</div>
+                <div className="rounded-2xl border border-white/10 bg-surface-deep p-4 sm:p-5">
+                  <div className="mb-4 flex items-center justify-between">
+                    <div className="font-label-caps text-label-caps text-text-muted">EXECUTION PIPELINE</div>
+                    <span className="text-[10px] font-mono uppercase tracking-wider text-white/30">Select a stage for details</span>
+                  </div>
                   <div className="flex flex-col md:flex-row justify-between relative">
                     <div className="hidden md:block absolute top-1/2 left-4 right-4 h-px bg-border-muted -translate-y-1/2 z-0"></div>
                     <div className="flex items-center gap-8 w-full justify-between z-10 relative overflow-x-auto pb-2 md:pb-0 hide-scrollbar">
@@ -682,14 +943,14 @@ export default function App() {
                         const isUnverified = node?.status === 'unverified';
                         
                         let bgClass = 'bg-surface-container border border-border-muted text-text-muted hover:border-primary cursor-pointer transition-colors';
-                        if (isCompleted) bgClass = 'bg-primary text-background shadow-[0_0_10px_rgba(255,255,255,0.2)] cursor-pointer';
+                        if (isCompleted) bgClass = 'bg-primary text-background shadow-[0_0_10px_rgba(208,188,255,0.28)] cursor-pointer';
                         if (isRunning) bgClass = 'bg-primary border border-primary text-background animate-pulse cursor-pointer';
                         if (isFailed) bgClass = 'bg-error text-background cursor-pointer';
                         if (isUnverified) bgClass = 'bg-amber-500 text-background cursor-pointer';
 
                         return (
                           <div key={agentName} className="flex flex-col items-center gap-2 min-w-[60px]" onClick={() => setActiveAgentNode(agentName)}>
-                            <div className={`w-4 h-4 flex items-center justify-center ${bgClass}`} title={`Inspect ${agentName} telemetry`}>
+                            <div className={`flex h-5 w-5 items-center justify-center rounded-full ${bgClass}`} title={`Inspect ${agentName} telemetry`}>
                               {isCompleted ? <span className="material-symbols-outlined text-[12px] font-bold">check</span> :
                               isFailed ? <span className="material-symbols-outlined text-[12px] font-bold">close</span> :
                               isUnverified ? <span className="material-symbols-outlined text-[12px] font-bold">warning</span> : null}
@@ -707,30 +968,30 @@ export default function App() {
                 {/* Main Grid */}
                 <div className="grid grid-cols-1 lg:grid-cols-10 gap-6">
                   {/* Left Panel (60%) */}
-                  <div className="lg:col-span-6 flex flex-col gap-0 border border-border-muted bg-surface-deep">
+                  <div className="flex flex-col gap-0 overflow-hidden rounded-2xl border border-white/10 bg-surface-deep lg:col-span-6">
                     {/* Tabs */}
-                    <div className="flex items-center border-b border-border-muted bg-background overflow-x-auto hide-scrollbar">
+                    <div className="flex items-center overflow-x-auto border-b border-white/10 bg-background hide-scrollbar">
                       <button 
                         onClick={() => setActiveTab('diff')}
-                        className={`px-6 py-3 font-code-sm text-code-sm flex items-center gap-2 whitespace-nowrap ${activeTab === 'diff' ? 'text-primary border-b-2 border-primary bg-surface-deep' : 'text-text-muted hover:text-primary transition-colors border-b-2 border-transparent'}`}
+                        className={`flex items-center gap-2 whitespace-nowrap border-b-2 px-4 py-3 font-code-sm text-code-sm transition-colors sm:px-5 ${activeTab === 'diff' ? 'border-primary bg-surface-deep text-primary' : 'border-transparent text-text-muted hover:text-primary'}`}
                       >
                         <span className="material-symbols-outlined text-[16px]">difference</span> Patch Diff
                       </button>
                       <button 
                         onClick={() => setActiveTab('diagnosis')}
-                        className={`px-6 py-3 font-code-sm text-code-sm flex items-center gap-2 whitespace-nowrap border-l border-border-muted ${activeTab === 'diagnosis' ? 'text-primary border-b-2 border-primary bg-surface-deep' : 'text-text-muted hover:text-primary transition-colors border-b-2 border-transparent'}`}
+                        className={`flex items-center gap-2 whitespace-nowrap border-b-2 border-l border-l-white/[0.07] px-4 py-3 font-code-sm text-code-sm transition-colors sm:px-5 ${activeTab === 'diagnosis' ? 'border-b-primary bg-surface-deep text-primary' : 'border-b-transparent text-text-muted hover:text-primary'}`}
                       >
                         <span className="material-symbols-outlined text-[16px]">bug_report</span> RCA Diagnosis
                       </button>
                       <button 
                         onClick={() => setActiveTab('logs')}
-                        className={`px-6 py-3 font-code-sm text-code-sm flex items-center gap-2 whitespace-nowrap border-l border-border-muted ${activeTab === 'logs' ? 'text-primary border-b-2 border-primary bg-surface-deep' : 'text-text-muted hover:text-primary transition-colors border-b-2 border-transparent'}`}
+                        className={`flex items-center gap-2 whitespace-nowrap border-b-2 border-l border-l-white/[0.07] px-4 py-3 font-code-sm text-code-sm transition-colors sm:px-5 ${activeTab === 'logs' ? 'border-b-primary bg-surface-deep text-primary' : 'border-b-transparent text-text-muted hover:text-primary'}`}
                       >
                         <span className="material-symbols-outlined text-[16px]">terminal</span> Sandbox Logs
                       </button>
                       <button 
                         onClick={() => setActiveTab('history')}
-                        className={`px-6 py-3 font-code-sm text-code-sm flex items-center gap-2 whitespace-nowrap border-l border-border-muted ${activeTab === 'history' ? 'text-primary border-b-2 border-primary bg-surface-deep' : 'text-text-muted hover:text-primary transition-colors border-b-2 border-transparent'}`}
+                        className={`flex items-center gap-2 whitespace-nowrap border-b-2 border-l border-l-white/[0.07] px-4 py-3 font-code-sm text-code-sm transition-colors sm:px-5 ${activeTab === 'history' ? 'border-b-primary bg-surface-deep text-primary' : 'border-b-transparent text-text-muted hover:text-primary'}`}
                       >
                         <span className="material-symbols-outlined text-[16px]">history</span> Iteration History
                       </button>
@@ -751,7 +1012,7 @@ export default function App() {
 
                       {activeTab === 'diagnosis' && (
                         <div className="flex-1 bg-surface-deep p-6 overflow-y-auto flex flex-col gap-4">
-                          <div className="border border-border-muted bg-background p-4">
+                          <div className="rounded-xl border border-white/[0.08] bg-background/70 p-4">
                             <h3 className="font-bold text-primary mb-2 flex items-center gap-2">
                               <span className="material-symbols-outlined text-error">warning</span> Failure Mechanism & Root Cause
                             </h3>
@@ -763,7 +1024,7 @@ export default function App() {
                             </p>
                           </div>
                           {sessionDetails?.diagnosis?.diff_trees?.plan && (
-                            <div className="border border-border-muted bg-background p-4">
+                            <div className="rounded-xl border border-white/[0.08] bg-background/70 p-4">
                               <h3 className="font-bold text-primary mb-2 flex items-center gap-2">
                                 <span className="material-symbols-outlined text-sky-400">psychology</span> Investigation & Action Plan
                               </h3>
@@ -772,7 +1033,7 @@ export default function App() {
                               </p>
                             </div>
                           )}
-                          <div className="border border-border-muted bg-background p-4">
+                          <div className="rounded-xl border border-white/[0.08] bg-background/70 p-4">
                             <h3 className="font-bold text-primary mb-2 flex items-center gap-2">
                               <span className="material-symbols-outlined text-primary">account_tree</span> Scoped Source Files & Blast Radius
                             </h3>
@@ -826,7 +1087,7 @@ export default function App() {
                       {activeTab === 'history' && (
                         <div className="flex-1 flex flex-col bg-surface-deep">
                           <div className="flex border-b border-border-muted">
-                            {[...Array(streamState.retryIteration + 1)].map((_, i) => (
+                            {Array.from({ length: historyTabCount }, (_, i) => (
                               <button 
                                 key={i}
                                 onClick={() => setActiveAttemptTab(i)}
@@ -837,10 +1098,28 @@ export default function App() {
                             ))}
                           </div>
                           <div className="p-6 text-text-muted font-code-sm">
-                            {activeAttemptTab === streamState.retryIteration ? (
-                              <p>Current iteration. {streamState.retryMessage}</p>
+                            {sessionAttempts[activeAttemptTab] ? (
+                              <div className="space-y-3">
+                                <div className="text-primary">
+                                  Status: {sessionAttempts[activeAttemptTab].status}
+                                  {sessionAttempts[activeAttemptTab].latency_sec > 0 &&
+                                    ` · ${(sessionAttempts[activeAttemptTab].latency_sec * 1000).toFixed(0)} ms`}
+                                </div>
+                                {sessionAttempts[activeAttemptTab].test_logs && (
+                                  <pre className="whitespace-pre-wrap break-words border border-border-muted bg-background p-3 text-xs">
+                                    {sessionAttempts[activeAttemptTab].test_logs}
+                                  </pre>
+                                )}
+                                {sessionAttempts[activeAttemptTab].patch_diff && (
+                                  <pre className="whitespace-pre overflow-auto border border-border-muted bg-background p-3 text-xs">
+                                    {sessionAttempts[activeAttemptTab].patch_diff}
+                                  </pre>
+                                )}
+                              </div>
+                            ) : activeAttemptTab === streamState.retryIteration ? (
+                              <p>{streamState.retryMessage || 'Current attempt is in progress.'}</p>
                             ) : (
-                              <p>Attempt #{activeAttemptTab + 1} failed constraints. Sent back for human/agent review.</p>
+                              <p>Attempt data has not been persisted by the backend yet.</p>
                             )}
                           </div>
                         </div>
@@ -851,26 +1130,43 @@ export default function App() {
                   {/* Right Panel (40%) */}
                   <div className="lg:col-span-4 flex flex-col gap-6">
                     {/* Confidence Card */}
-                    <div className="bento-grid group">
-                      <div className="bento-item p-6 flex flex-col items-center justify-center cursor-help">
+                    <div className="grid gap-3">
+                      <div className="group relative flex cursor-help flex-col items-center justify-center rounded-2xl border border-white/10 bg-surface-deep p-6">
                         <div className="font-label-caps text-label-caps text-text-muted mb-2 tracking-widest">OVERALL CONFIDENCE</div>
                         <div className="font-headline-lg text-[64px] leading-none text-primary font-bold tracking-tighter">
                           {streamState.confidenceScore !== null ? (streamState.confidenceScore * 100).toFixed(0) : '--'}
                           <span className="text-[32px] text-text-muted">%</span>
                         </div>
-                        <div className="hidden group-hover:block absolute bg-surface-container border border-border-muted p-2 text-xs text-text-muted mt-24 shadow-lg z-50">
-                          Weighted average of Test Pass Rate (40%), Static Analysis (30%), and Context Match (30%).
+                        <div className="absolute left-1/2 top-[70%] z-50 hidden w-64 -translate-x-1/2 rounded-lg border border-border-muted bg-surface-container p-3 text-xs text-text-muted shadow-lg group-hover:block">
+                          Confidence reported by the backend from its available verification signals.
                         </div>
                       </div>
-                      <div className="bento-item p-6 space-y-5">
+                      <div className="space-y-5 rounded-2xl border border-white/10 bg-surface-deep p-5">
                         <div className="relative group/bar cursor-help">
                           <div className="flex justify-between font-label-caps text-label-caps text-text-muted mb-2">
                             <span>TEST PASS (SANDBOX)</span>
-                            <span className="text-primary">{streamState.finalDiff ? '100%' : '0%'}</span>
+                            <span className="text-primary">
+                              {streamState.verdict === 'passed' || sessionDetails?.status === 'completed'
+                                ? 'Passed'
+                                : streamState.verdict === 'failed' || sessionDetails?.status === 'failed'
+                                  ? 'Failed'
+                                  : streamState.verdict === 'unverified' || sessionDetails?.status === 'unverified'
+                                    ? 'Unverified'
+                                    : 'Pending'}
+                            </span>
                           </div>
                           <div className="flex gap-1">
                             {[...Array(10)].map((_, i) => (
-                              <div key={i} className={`h-2 flex-1 ${streamState.finalDiff ? 'bg-primary' : 'border border-border-muted'}`}></div>
+                              <div
+                                key={i}
+                                className={`h-2 flex-1 ${
+                                  streamState.verdict === 'passed' || sessionDetails?.status === 'completed'
+                                    ? 'bg-primary'
+                                    : streamState.verdict === 'failed' || sessionDetails?.status === 'failed'
+                                      ? 'bg-error'
+                                      : 'border border-border-muted'
+                                }`}
+                              />
                             ))}
                           </div>
                         </div>
@@ -878,30 +1174,30 @@ export default function App() {
                     </div>
 
                     {/* Action Center */}
-                    <div className="border border-border-muted bg-surface p-6 flex flex-col gap-4">
+                    <div className="flex flex-col gap-3 rounded-2xl border border-white/10 bg-surface-deep p-5">
                       <button 
                         onClick={handleApprove}
-                        disabled={!streamState.isComplete || !streamState.finalDiff}
-                        className={`w-full font-headline-md text-body-md font-bold py-4 flex items-center justify-center gap-2 transition-colors
-                          ${(!streamState.isComplete || !streamState.finalDiff) 
+                        disabled={!streamState.isComplete || !streamState.finalDiff || isSessionActionPending}
+                        className={`w-full rounded-xl font-headline-md text-body-md font-bold py-4 flex items-center justify-center gap-2 transition-colors
+                                ${(!streamState.isComplete || !streamState.finalDiff || isSessionActionPending)
                             ? 'bg-surface-container text-text-muted cursor-not-allowed border border-border-muted' 
                             : 'bg-primary text-background hover:bg-tertiary-fixed'}`}
                       >
                         <span className="material-symbols-outlined">merge_type</span>
-                        Approve & Create Pull Request
+                        Approve Fix
                       </button>
                       <button 
                         onClick={() => setIsRetryModalOpen(true)}
-                        disabled={!activeSession}
-                        className={`w-full border border-border-muted font-body-md font-bold py-4 flex items-center justify-center gap-2 transition-colors
-                          ${!activeSession ? 'text-text-muted opacity-50 cursor-not-allowed' : 'text-primary hover:bg-surface-container'}`}
+                        disabled={!activeSession || isSessionActionPending}
+                        className={`w-full rounded-xl border border-border-muted font-body-md font-bold py-4 flex items-center justify-center gap-2 transition-colors
+                                ${!activeSession || isSessionActionPending ? 'text-text-muted opacity-50 cursor-not-allowed' : 'text-primary hover:bg-surface-container'}`}
                       >
                         <span className="material-symbols-outlined">refresh</span>
                         Request HITL Retry
                       </button>
                       <button 
                         onClick={handleDismiss}
-                        disabled={!activeSession}
+                        disabled={!activeSession || isSessionActionPending}
                         className="w-full text-error font-body-md py-2 hover:bg-error/10 transition-colors disabled:opacity-50"
                       >
                         Dismiss / Reject
@@ -980,7 +1276,9 @@ export default function App() {
               </div>
               <div className="flex justify-end gap-4 mt-6">
                 <button type="button" onClick={() => setIsNewRunModalOpen(false)} className="px-4 py-2 text-text-muted hover:text-primary">Cancel</button>
-                <button type="submit" className="bg-primary text-background px-6 py-2 font-bold hover:bg-tertiary-fixed">Execute Run</button>
+                <button type="submit" disabled={isStartingRun} className="bg-primary text-background px-6 py-2 font-bold hover:bg-tertiary-fixed disabled:opacity-50">
+                  {isStartingRun ? 'Starting…' : 'Execute Run'}
+                </button>
               </div>
             </form>
           </div>
@@ -1007,7 +1305,13 @@ export default function App() {
             </div>
             <div className="flex justify-end gap-4 mt-6">
               <button onClick={() => setIsRetryModalOpen(false)} className="px-4 py-2 text-text-muted hover:text-primary">Cancel</button>
-              <button onClick={handleRequestRetry} className="bg-primary text-background px-6 py-2 font-bold hover:bg-tertiary-fixed">Submit & Restart Loop</button>
+              <button
+                onClick={handleRequestRetry}
+                disabled={isSessionActionPending}
+                className="bg-primary text-background px-6 py-2 font-bold hover:bg-tertiary-fixed disabled:opacity-50"
+              >
+                {isSessionActionPending ? 'Starting…' : 'Submit & Restart Loop'}
+              </button>
             </div>
           </div>
         </div>
